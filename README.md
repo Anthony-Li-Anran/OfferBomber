@@ -12,8 +12,8 @@ Local-first, general-purpose AI job-hunting agent. Any user can install it, defi
 | Reactive Resume (clone → fill → PDF → validation) | **Implemented & live-verified with a real key** |
 | WorkBuddy model adapter | Adapter implemented; **not live-verified** (needs credentials) |
 | DeepSeek Harness model adapter | Adapter implemented; **not live-verified** (needs `dsh` runtime) |
-| Automatic job application sending | Not implemented |
-| Email management / sync | Not implemented |
+| Automatic job application sending | **Implemented** — durable pre-send records, idempotent replay, human approval required |
+| Email management / sync | **Implemented** — IMAP/SMTP, Gmail API optional, loopback protocol verified |
 | MCP Server (36 tools, stdio) | **Implemented & verified** at MCP protocol level; Phase 3.3 security hardened |
 | JobSearchProfile campaigns | **Implemented** — multiple per user, all fields optional, no hardcoded preferences |
 | Multi-source discovery | **Implemented** — ATS + official JSON-LD careers + user-configured search/community + CSV/JSON import |
@@ -21,7 +21,7 @@ Local-first, general-purpose AI job-hunting agent. Any user can install it, defi
 | Applications & email | **Implemented** — drafts, human approval, idempotent submit; real send needs credentials |
 | Feedback / scheduler / reports | **Implemented** — inbox sync, classification, SQLite task queue, Markdown+JSON daily report |
 | MCP human approval (local CLI) | **Implemented** (`offerbomber mcp pending/preview/approve/reject`) |
-| Scheduler | Not implemented |
+| Scheduler | **Implemented** — SQLite queue, bounded worker, crash recovery |
 
 See `CAPABILITY_STATUS` for the authoritative, machine-readable status list.
 
@@ -30,6 +30,20 @@ OfferBomber over MCP — no model API key needed. See `docs/MCP_INTEGRATION.md` 
 `src/offerbomber/integrations/mcp/server.py`. The server is verified at the real MCP
 protocol level (stdio handshake + tools/list + tools/call); WorkBuddy/dsh host-side
 integration still needs to be performed in the user's environment.
+
+### Mailbox setup
+
+```bash
+offerbomber email setup          # choose a preset or enter custom IMAP/SMTP; code is requested once
+offerbomber email list           # never prints credentials
+offerbomber email doctor         # probes capabilities, reports failures honestly
+offerbomber email test --confirm-self  # optional real self-send, requires explicit flag
+offerbomber agent worker --cycles 1    # bounded local task execution
+```
+
+The credentials are stored in the OS keyring by default. If no keyring is available,
+choose the `file` backend; the JSON file is written with `0600` permissions on POSIX.
+No authorization code or access token is ever written to `config.yaml` or the database.
 
 ### MCP security model (Phase 3.3)
 
@@ -173,7 +187,7 @@ The full 25-table task-book schema plus `resume_imports` and the FTS5 virtual ta
 ## Tests
 
 ```bash
-PYTHONPATH=src pytest tests/ -q        # 171 passed, 1 skipped (verified 2026-11-20, Phase 4-6)
+PYTHONPATH=src pytest tests/ -q        # 191 passed, 1 skipped (verified 2026-11-27, Phase 4.1)
 # The single skip is the real-Gmail integration test, enabled only with explicit
 # user authorization (OFFERBOMBER_LIVE_GMAIL_TEST=1). No mock is counted as real.
 ```
@@ -185,11 +199,11 @@ Coverage includes Chinese dedup, malformed source isolation, single-record isola
 ## Known limitations
 
 - Scanned-PDF OCR is not available; the model parser explicitly reports unusable text instead of pretending success. Complex two-column reading order needs manual review.
-- `official_careers`, `search_engine`, `xiaohongshu_public` and `auto_expand_companies` are configuration placeholders only.
+- `official_careers` is implemented for configured career URLs. `search_engine`, `xiaohongshu_public` and `auto_expand_companies` still require the user's configured provider and are not enabled without it.
 - WorkBuddy and DeepSeek Harness adapters are implemented against documented interfaces but **not live-verified** (no credentials/runtime here). The optional `openai_compatible` adapter was live-verified with a real DeepSeek key (2026-11-20) for structured JD analysis; it is off by default. Without any configured real provider, `auto` uses Mock and says so.
 - Reactive Resume generation requires a real API key and a source resume id; automated PDF checks cannot certify visual layout — human preview is required.
-- Email sending, applications, reports and scheduling ARE implemented locally. Real email send and inbox sync require the user to configure Gmail OAuth credentials (`OFFERBOMBER_GMAIL_CREDENTIALS`) and explicitly approve each application; without them the tools fail closed and no fake success is reported. The MCP server is implemented (36 tools, stdio transport).
-- Recruitment email extraction is not implemented; `apply_method` stays `official_form`/`unknown`.
+- Email sending, applications, reports and scheduling ARE implemented locally. Gmail is only an optional provider; QQ, 163, 126, Outlook, 139, 189 and custom IMAP/SMTP accounts are configured with `offerbomber email setup` and stored in the OS keyring (or an explicit protected local file). Credentials are never written to config, SQLite or MCP output; real sends still require human approval. The MCP server is implemented (36 tools, stdio transport).
+- Recruitment email classification, thread association and event extraction are implemented. Low-confidence or unassociated messages enter the human-review queue instead of changing application state.
 
 ## License
 
