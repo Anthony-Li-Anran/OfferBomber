@@ -894,6 +894,7 @@ class McpToolkit:
             from ...storage.models import Company, DiscoveryRun, JobSource
 
             queue = TaskQueue(self.ctx.sessions, user_id=self.user_id)
+            schedules: list[tuple[int, str]] = []
             with self.ctx.session() as session:
                 for candidate in result.candidates:
                     company = repo.get_or_create_company(session, candidate.name)
@@ -907,11 +908,8 @@ class McpToolkit:
                             candidate.board_token or candidate.careers_url,
                             candidate.careers_url,
                         )
-                        queue.enqueue(
-                            "DISCOVER_JOBS", {"platform": candidate.platform},
-                            schedule_key=f"{self.user_id}:company:{source.id}",
-                            interval_minutes=max(60, self.ctx.settings.discovery.interval_hours * 60),
-                        )
+                        session.flush()
+                        schedules.append((int(source.id), candidate.platform))
                     else:
                         company.failure_count = int(company.failure_count or 0) + 1
                 session.add(DiscoveryRun(
@@ -921,6 +919,14 @@ class McpToolkit:
                     created_at=_now(), updated_at=_now(),
                 ))
                 session.commit()
+            # Queue writes use their own sessions; never nest them inside an
+            # open SQLite write transaction or the database will lock.
+            for source_id, platform in schedules:
+                queue.enqueue(
+                    "DISCOVER_JOBS", {"platform": platform},
+                    schedule_key=f"{self.user_id}:company:{source_id}",
+                    interval_minutes=max(60, self.ctx.settings.discovery.interval_hours * 60),
+                )
             payload["persisted_sources"] = len(result.verified)
             return _ok(payload)
         except Exception as exc:
@@ -1175,17 +1181,25 @@ class McpToolkit:
             return _ok({"prepared": prepared, "count": len(prepared)})
 
         def process_send(payload: dict[str, Any]) -> dict[str, Any]:
+            pipeline = self._pipeline()
+            outcome = pipeline.auto_run(
+                max_items=int(payload.get("max_items", 5)), allow_write=True
+            )
+            if not outcome.get("ok") and outcome.get("error"):
+                return _fail(outcome["error"], "automatic send reservation failed")
             status = self.application_status()
             pending = [
                 a for a in status.get("applications", [])
                 if a.get("status") in {"PENDING_APPROVAL", "MANUAL_ACTION_REQUIRED"}
             ]
-            # Real sends still require a human-approved token in a local terminal.
             return _ok({
                 "connected_to": "application_pipeline",
                 "pending_human_action": pending,
-                "sent": 0,
-                "policy": "no_automatic_send_without_human_approval",
+                "sent": outcome.get("sent", 0),
+                "skipped": outcome.get("skipped", 0),
+                "authorization": outcome.get("authorization", "AUTO_OFF"),
+                "results": outcome.get("results", []),
+                "policy": "human_token_or_valid_standing_auto_grant",
             })
 
         def sync_email(payload: dict[str, Any]) -> dict[str, Any]:

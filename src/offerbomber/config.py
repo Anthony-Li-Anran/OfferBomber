@@ -17,7 +17,10 @@ from pydantic import BaseModel, Field, field_validator
 
 # Single source of truth for what this release actually implements. Config keys
 # may exist for future phases; they must never be presented as working features.
+VERSION = "0.5.0rc1"
+
 CAPABILITY_STATUS: dict[str, str] = {
+    "release": VERSION,
     "discovery.greenhouse": "implemented",
     "discovery.lever": "implemented",
     "discovery.ashby": "implemented",
@@ -41,7 +44,7 @@ CAPABILITY_STATUS: dict[str, str] = {
     "email.sync": "implemented_provider_dependent",
     "email.imap_smtp": "implemented_local_protocol_verified",
     "email.gmail_api": "optional_requires_google_client",
-    "email.outlook_oauth2": "adapter_requires_oauth2_credentials",
+    "email.outlook_oauth2": "protocol_adapter_oauth_login_wizard_not_implemented",
     "email.multi_account": "implemented",
     "email.server_drafts": "provider_dependent_local_fallback",
     "email.auto_reply": "not_implemented",

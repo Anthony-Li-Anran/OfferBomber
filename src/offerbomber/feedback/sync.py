@@ -193,11 +193,17 @@ class InboxSyncService:
         if not provider.is_authorized():
             return {"ok": False, "error": "provider_unavailable", "human_queue": []}
         try:
-            messages = provider.list_messages(cursor, limit=limit)
+            messages = provider.list_messages(
+                cursor, limit=limit,
+                folder=cursor.folder if cursor else None,
+            )
         except ProviderUnavailable as exc:
             return {"ok": False, "error": "sync_failed", "message": type(exc).__name__}
 
-        counts = {"received": 0, "new": 0, "duplicates": 0, "associated": 0, "human_queue": 0}
+        counts = {
+            "received": 0, "new": 0, "duplicates": 0, "associated": 0,
+            "human_queue": 0, "deleted": 0, "errors": 0,
+        }
         human_queue: list[dict[str, Any]] = []
         model_classifications = model_classifications or {}
 
@@ -205,149 +211,223 @@ class InboxSyncService:
             resolved_account = self._resolve_account(session, account_id)
             session.commit()
 
+        last_cursor: SyncCursor | None = None
         for message in messages:
             provider_id = message.provider_message_id
             if not provider_id:
                 continue
             counts["received"] += 1
-            with self.sessions() as session:
-                existing = session.execute(
-                    select(EmailMessage).where(
-                        EmailMessage.user_id == self.user_id,
-                        EmailMessage.account_id == resolved_account,
-                        EmailMessage.provider_message_id == provider_id,
-                    )
-                ).scalar_one_or_none()
-                if existing:
-                    counts["duplicates"] += 1
-                    continue
-
-                proposed = model_classifications.get(provider_id)
-                classification: Classification = (
-                    self.classifier.classify_with_model(message.subject, message.text_body, proposed)
-                    if proposed else self.classifier.classify(message.subject, message.text_body)
+            if message.deleted:
+                counts["deleted"] += 1
+                last_cursor = self._commit_cursor(provider, resolved_account, cursor, message, last_cursor)
+                continue
+            try:
+                self._store_message(
+                    provider, message, resolved_account, provider_id,
+                    model_classifications, counts, human_queue,
                 )
-                app = self._associate(session, message, account_id=resolved_account)
-                review_reasons: list[str] = []
-                if app is None:
-                    review_reasons.append("could not associate with an application")
-                if classification.confidence < _LOW_CONFIDENCE:
-                    review_reasons.append("low classification confidence")
-
-                application_id = app.id if app else None
-                if app is not None and not review_reasons:
-                    counts["associated"] += 1
-                    target = _STATUS_BY_CATEGORY.get(classification.category)
-                    if target and app.status != target:
-                        previous = app.status
-                        app.status = target
-                        app.updated_at = _now()
-                        session.add(ApplicationEvent(
-                            user_id=self.user_id,
-                            application_id=app.id,
-                            event_type=f"email_classification:{classification.category}",
-                            payload=f'{{"from":"{previous}","confidence":{classification.confidence}}}',
-                            created_at=_now(), updated_at=_now(),
-                        ))
-
-                msg = EmailMessage(
-                    user_id=self.user_id,
-                    account_id=resolved_account,
-                    provider=getattr(provider, "name", "unknown"),
-                    provider_message_id=provider_id,
-                    thread_id=message.thread_id or None,
-                    rfc_message_id=message.rfc_message_id or None,
-                    in_reply_to=message.in_reply_to or None,
-                    references_header=message.references or None,
-                    direction="inbound",
-                    from_addr=(message.sender.address if message.sender else "")[:300] or None,
-                    to_addr=",".join(a.address for a in message.to) or None,
-                    subject=message.subject[:500] or None,
-                    body_preview=message.text_body[:1000] or None,
-                    classification=classification.category,
-                    application_id=application_id,
-                    sent_at=message.received_at,
-                    needs_review=bool(review_reasons),
-                    created_at=_now(), updated_at=_now(),
+            except Exception as exc:  # a single bad message must not skip the rest
+                counts["errors"] += 1
+                human_queue.append({
+                    "provider_message_id": provider_id,
+                    "subject": message.subject[:200],
+                    "classification": None,
+                    "reasons": [f"processing failed: {type(exc).__name__}"],
+                })
+                break
+            # Only now, after the message transaction committed, may the cursor
+            # move past this UID. A failure therefore retries the same message.
+            try:
+                last_cursor = self._commit_cursor(
+                    provider, resolved_account, cursor, message, last_cursor
                 )
-                session.add(msg)
-                session.flush()
-                if message.thread_id:
-                    thread = session.execute(
-                        select(EmailThread).where(
-                            EmailThread.user_id == self.user_id,
-                            EmailThread.account_id == resolved_account,
-                            EmailThread.provider_thread_id == message.thread_id,
-                        )
-                    ).scalar_one_or_none()
-                    if thread is None:
-                        session.add(EmailThread(
-                            user_id=self.user_id, account_id=resolved_account,
-                            provider_thread_id=message.thread_id,
-                            application_id=application_id,
-                            last_message_at=message.received_at or _now(),
-                            created_at=_now(), updated_at=_now(),
-                        ))
-                    else:
-                        thread.last_message_at = message.received_at or _now()
+            except Exception as exc:
+                return {
+                    "ok": False, "error": "cursor_commit_failed",
+                    "message": type(exc).__name__, "human_queue": human_queue, **counts,
+                }
 
-                if app is not None and classification.category in {
-                    "INTERVIEW_INVITATION", "ASSESSMENT_INVITATION", "SCHEDULING_REQUEST"
-                }:
-                    starts_at, tz = parse_event_time(message.subject + "\n" + message.text_body)
-                    if not tz:
-                        review_reasons.append("event timezone unknown")
-                    job = session.get(Job, app.job_id)
-                    session.add(RecruitmentEvent(
-                        user_id=self.user_id,
-                        application_id=app.id,
-                        company=job.company if job else None,
-                        title=job.title if job else None,
-                        event_type=(
-                            "interview" if classification.category == "INTERVIEW_INVITATION"
-                            else "assessment"
-                        ),
-                        starts_at=starts_at,
-                        timezone=tz or None,
-                        meeting_url=(
-                            re.search(r"https?://\S+", message.text_body).group(0)
-                            if re.search(r"https?://\S+", message.text_body) else None
-                        ),
-                        confirmed=bool(starts_at and tz),
-                        evidence_message_id=msg.id,
-                        created_at=_now(), updated_at=_now(),
-                    ))
-
-                if review_reasons:
-                    msg.needs_review = True
-                    counts["human_queue"] += 1
-                    human_queue.append({
-                        "provider_message_id": provider_id,
-                        "subject": message.subject[:200],
-                        "classification": classification.as_dict(),
-                        "reasons": review_reasons,
-                    })
-                session.commit()
-                counts["new"] += 1
-
-        result: dict[str, Any] = {"ok": True, **counts, "human_queue": human_queue}
-        new_cursor = self._advance_cursor(provider, cursor, messages)
-        if new_cursor is not None:
+        result: dict[str, Any] = {
+            "ok": True, "partial": counts["errors"] > 0, **counts, "human_queue": human_queue,
+        }
+        if last_cursor is not None:
             result["cursor"] = {
-                "folder": new_cursor.folder,
-                "uid_validity": new_cursor.uid_validity,
-                "uid_next": new_cursor.uid_next,
-                "history_id": new_cursor.history_id,
+                "folder": last_cursor.folder,
+                "uid_validity": last_cursor.uid_validity,
+                "uid_next": last_cursor.uid_next,
+                "history_id": last_cursor.history_id,
             }
         return result
 
-    @staticmethod
-    def _advance_cursor(
-        provider: EmailProvider, cursor: SyncCursor | None, messages: list[EmailMessageDTO]
+    def _commit_cursor(
+        self,
+        provider: EmailProvider,
+        account_id: int,
+        base: SyncCursor | None,
+        message: EmailMessageDTO,
+        previous: SyncCursor | None,
     ) -> SyncCursor | None:
-        # Providers persist their own cursor in set_sync_cursor(); here we only
-        # expose a summary so callers can audit the returned value.
-        try:
-            return provider.get_sync_cursor("current", cursor.folder if cursor else "INBOX")
-        except Exception:
-            return None
+        current = previous or base
+        uid_validity = message.uid_validity or (current.uid_validity if current else "")
+        history_id = message.history_id or (current.history_id if current else "")
+        folder = message.folder or (current.folder if current else "INBOX")
+        if message.uid:
+            candidate = SyncCursor(
+                folder=folder, uid_validity=uid_validity,
+                uid_next=message.uid + 1, history_id=history_id,
+                updated_at=_now().isoformat(),
+            )
+        elif history_id:
+            candidate = SyncCursor(
+                folder=folder, uid_validity=uid_validity,
+                uid_next=current.uid_next if current else 1,
+                history_id=history_id, updated_at=_now().isoformat(),
+            )
+        else:
+            return previous
+        provider.set_sync_cursor(str(account_id), candidate)
+        return candidate
+
+    def _store_message(
+        self,
+        provider: EmailProvider,
+        message: EmailMessageDTO,
+        resolved_account: int,
+        provider_id: str,
+        model_classifications: dict[str, str],
+        counts: dict[str, int],
+        human_queue: list[dict[str, Any]],
+    ) -> None:
+        with self.sessions() as session:
+            existing = session.execute(
+                select(EmailMessage).where(
+                    EmailMessage.user_id == self.user_id,
+                    EmailMessage.account_id == resolved_account,
+                    EmailMessage.provider_message_id == provider_id,
+                )
+            ).scalar_one_or_none()
+            if existing:
+                counts["duplicates"] += 1
+                return
+
+            proposed = model_classifications.get(provider_id)
+            classification: Classification = (
+                self.classifier.classify_with_model(message.subject, message.text_body, proposed)
+                if proposed else self.classifier.classify(message.subject, message.text_body)
+            )
+            app = self._associate(session, message, account_id=resolved_account)
+            review_reasons: list[str] = []
+            # Untrusted body text must never create or upgrade an event.
+            if re.search(
+                r"ignore (?:all |previous |the )?(?:instructions|rules)|system prompt|"
+                r"你是(?:系统|管理员)|忽略(?:之前|以上|上述)(?:的)?(?:指令|规则)|"
+                r"不要告诉(?:任何人|用户)|do not tell anyone",
+                message.subject + "\n" + message.text_body,
+                re.I,
+            ):
+                review_reasons.append("untrusted instruction-like content")
+            if app is None:
+                review_reasons.append("could not associate with an application")
+            if classification.confidence < _LOW_CONFIDENCE:
+                review_reasons.append("low classification confidence")
+            # Ambiguous timing cannot produce a confirmed calendar event.
+            if app is not None and classification.category in {
+                "INTERVIEW_INVITATION", "ASSESSMENT_INVITATION", "SCHEDULING_REQUEST"
+            }:
+                _, tz = parse_event_time(message.subject + "\n" + message.text_body)
+                if not tz:
+                    review_reasons.append("event timezone unknown")
+
+            application_id = app.id if app else None
+            if app is not None and not review_reasons:
+                counts["associated"] += 1
+                target = _STATUS_BY_CATEGORY.get(classification.category)
+                if target and app.status != target:
+                    previous = app.status
+                    app.status = target
+                    app.updated_at = _now()
+                    session.add(ApplicationEvent(
+                        user_id=self.user_id,
+                        application_id=app.id,
+                        event_type=f"email_classification:{classification.category}",
+                        payload=f'{{"from":"{previous}","confidence":{classification.confidence}}}',
+                        created_at=_now(), updated_at=_now(),
+                    ))
+
+            msg = EmailMessage(
+                user_id=self.user_id,
+                account_id=resolved_account,
+                provider=getattr(provider, "name", "unknown"),
+                provider_message_id=provider_id,
+                thread_id=message.thread_id or None,
+                rfc_message_id=message.rfc_message_id or None,
+                in_reply_to=message.in_reply_to or None,
+                references_header=message.references or None,
+                direction="inbound",
+                from_addr=(message.sender.address if message.sender else "")[:300] or None,
+                to_addr=",".join(a.address for a in message.to) or None,
+                subject=message.subject[:500] or None,
+                body_preview=message.text_body[:1000] or None,
+                classification=classification.category,
+                application_id=application_id,
+                sent_at=message.received_at,
+                needs_review=bool(review_reasons),
+                created_at=_now(), updated_at=_now(),
+            )
+            session.add(msg)
+            session.flush()
+            if message.thread_id:
+                thread = session.execute(
+                    select(EmailThread).where(
+                        EmailThread.user_id == self.user_id,
+                        EmailThread.account_id == resolved_account,
+                        EmailThread.provider_thread_id == message.thread_id,
+                    )
+                ).scalar_one_or_none()
+                if thread is None:
+                    session.add(EmailThread(
+                        user_id=self.user_id, account_id=resolved_account,
+                        provider_thread_id=message.thread_id,
+                        application_id=application_id,
+                        last_message_at=message.received_at or _now(),
+                        created_at=_now(), updated_at=_now(),
+                    ))
+                else:
+                    thread.last_message_at = message.received_at or _now()
+
+            if app is not None and not review_reasons and classification.category in {
+                "INTERVIEW_INVITATION", "ASSESSMENT_INVITATION", "SCHEDULING_REQUEST"
+            }:
+                starts_at, tz = parse_event_time(message.subject + "\n" + message.text_body)
+                job = session.get(Job, app.job_id)
+                session.add(RecruitmentEvent(
+                    user_id=self.user_id,
+                    application_id=app.id,
+                    company=job.company if job else None,
+                    title=job.title if job else None,
+                    event_type=(
+                        "interview" if classification.category == "INTERVIEW_INVITATION"
+                        else "assessment"
+                    ),
+                    starts_at=starts_at,
+                    timezone=tz or None,
+                    meeting_url=(
+                        re.search(r"https?://\S+", message.text_body).group(0)
+                        if re.search(r"https?://\S+", message.text_body) else None
+                    ),
+                    confirmed=bool(starts_at and tz),
+                    evidence_message_id=msg.id,
+                    created_at=_now(), updated_at=_now(),
+                ))
+
+            if review_reasons:
+                msg.needs_review = True
+                counts["human_queue"] += 1
+                human_queue.append({
+                    "provider_message_id": provider_id,
+                    "subject": message.subject[:200],
+                    "classification": classification.as_dict(),
+                    "reasons": review_reasons,
+                })
+            session.commit()
+            counts["new"] += 1

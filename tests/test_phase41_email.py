@@ -437,23 +437,32 @@ def test_auto_grant_enforces_weekly_cap_and_company_repetition(file_db, store):
     account = _account(factory)
     _job(factory, company="Acme", title="Data Analyst")
     _job(factory, company="Acme", title="Data Scientist")
-    pipeline = ApplicationPipeline(factory, store)
+    provider = _FakeProvider()
+
+    class _EmailService:
+        def provider(self, account_id=None):
+            return provider
+
+        def _account_row(self, account_id=None):
+            return None
+
+    pipeline = ApplicationPipeline(factory, store, email_service=_EmailService())
     pipeline.set_mode("AUTO", max_per_day=10)
     future = _now() + timedelta(days=1)
     assert pipeline.grant_auto(
         account.id, CHANNEL_EMAIL, daily_limit=10, weekly_limit=10,
         max_per_company=1, expires_at=future, allow_write=True,
     )["ok"]
-    provider = _FakeProvider()
-    results = []
     for job_id in (1, 2):
         app_id, _ = pipeline.ensure_application(job_id)
-        prepared = _prepare_and_approve(
-            pipeline, store, app_id, account_id=account.id
+        prepared = pipeline.prepare(
+            app_id, channel=CHANNEL_EMAIL, recipient="hr@acme.com",
+            subject="Application", body="Dear hiring team, please consider me.",
+            account_id=account.id,
         )
-        results.append(pipeline.submit(prepared["confirmation_token"], provider, allow_write=True))
-    assert results[0]["ok"] and results[0]["status"] == "SUBMITTED"
-    assert results[1]["error"] == "automation_paused"
+        assert prepared["ok"]
+    result = pipeline.auto_run(max_items=5, allow_write=True)
+    assert result["ok"] and result["sent"] == 1 and result["skipped"] == 1
     assert len(provider.sent) == 1
 
 

@@ -93,6 +93,10 @@ class EmailMessageDTO:
     attachments: list[EmailAttachmentMeta] = field(default_factory=list)
     folder: str = "INBOX"
     raw_headers: dict[str, str] = field(default_factory=dict)
+    uid: int = 0
+    uid_validity: str = ""
+    history_id: str = ""
+    deleted: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -381,6 +385,16 @@ class CredentialStore:
             return None
         return keyring
 
+    def keyring_available(self) -> bool:
+        """True only when a keyring backend can actually store a secret."""
+        ring = self._keyring()
+        if ring is None:
+            return False
+        try:
+            return bool(ring.get_backend())
+        except Exception:
+            return False
+
     def resolve(self, ref: str) -> dict[str, Any]:
         safe_ref = self._safe_name(ref)
         ring = self._keyring()
@@ -649,17 +663,15 @@ class GmailOAuthProvider(BaseEmailProvider):
         except Exception as exc:
             raise ProviderUnavailable(f"Gmail list failed: {type(exc).__name__}") from exc
         ids = [str(item.get("id", "")) for item in resp.get("messages", []) if item.get("id")]
+        history_id = str(resp.get("historyId", cursor.history_id if cursor else ""))
         result: list[EmailMessageDTO] = []
         for message_id in ids:
             item = self.get_message(message_id)
             if item is not None:
+                item.history_id = history_id
                 result.append(item)
-        cursor = SyncCursor(
-            folder=folder or "INBOX",
-            history_id=str(resp.get("historyId", cursor.history_id if cursor else "")),
-            updated_at=datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
-        )
-        self.set_sync_cursor("me", cursor)
+        # Cursor ownership belongs to the sync layer: it advances only after
+        # every message in the batch has been committed to the database.
         return result
 
     def get_message(self, provider_message_id: str, *, folder: str | None = None) -> EmailMessageDTO | None:
@@ -896,48 +908,60 @@ class ImapSmtpProvider(BaseEmailProvider):
     def list_messages(
         self, cursor: SyncCursor | None = None, *, limit: int = 50, folder: str | None = None
     ) -> list[EmailMessageDTO]:
+        """Return the OLDEST unseen UIDs, in ascending order.
+
+        The provider never advances a persistent cursor here. The sync layer
+        commits each message and then stores uid_next = uid + 1 atomically with
+        that progress, so a failed message can never skip the rest of a batch.
+        """
         target = folder or self.incoming.folder or "INBOX"
         client = self._imap()
         try:
             validity = self._select(client, target)
             if cursor and cursor.uid_validity and cursor.uid_validity != validity:
+                # UIDVALIDITY changed: UIDs are no longer comparable. Restart
+                # from the beginning; deduplication is enforced by the DB.
                 cursor = SyncCursor(folder=target, uid_validity=validity, uid_next=1)
-            criteria = f"UID {cursor.uid_next}:*" if cursor and cursor.uid_next > 1 else "ALL"
+            uid_next = cursor.uid_next if cursor and cursor.uid_next > 0 else 1
+            criteria = f"UID {uid_next}:*" if uid_next > 1 else "ALL"
             code, data = client.uid("SEARCH", None, criteria)
             if code != "OK":
                 raise ProviderUnavailable("imap UID SEARCH failed")
             uids: list[int] = []
             for chunk in data:
                 if chunk:
-                    uids.extend(int(x) for x in chunk.split() if x.isdigit())
-            uids = sorted(uids)[-max(1, min(limit, 500)):]
+                    for token in chunk.split():
+                        if token.isdigit() and int(token) >= uid_next:
+                            uids.append(int(token))
+            uids = sorted(set(uids))[: max(1, min(limit, 500))]
             if not uids:
-                new_cursor = SyncCursor(
-                    folder=target,
-                    uid_validity=validity,
-                    uid_next=cursor.uid_next if cursor else 1,
-                    history_id=cursor.history_id if cursor else "",
-                    updated_at=datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
-                )
-                self.set_sync_cursor(self.account, new_cursor)
                 return []
             code, data = client.uid("FETCH", ",".join(str(u) for u in uids), "(RFC822)")
             if code != "OK":
                 raise ProviderUnavailable("imap UID FETCH failed")
-            result: list[EmailMessageDTO] = []
+            fetched: dict[int, bytes] = {}
             for uid, raw in self._fetch_pairs(data):
+                if uid.isdigit():
+                    fetched[int(uid)] = raw
+            result: list[EmailMessageDTO] = []
+            for uid in uids:
+                raw = fetched.get(uid, b"")
                 if raw:
-                    result.append(parse_mime_message(
+                    dto = parse_mime_message(
                         raw, provider=self.name, account_id=self.account,
-                        provider_message_id=uid, folder=target,
-                    ))
-            new_cursor = SyncCursor(
-                folder=target,
-                uid_validity=validity,
-                uid_next=max(uids) + 1,
-                updated_at=datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
-            )
-            self.set_sync_cursor(self.account, new_cursor)
+                        provider_message_id=str(uid), folder=target,
+                    )
+                else:
+                    # An expunged/deleted UID still has to move the cursor past
+                    # itself, otherwise every later sync would stall on it.
+                    dto = EmailMessageDTO(
+                        provider=self.name, account_id=self.account,
+                        provider_message_id=str(uid), folder=target,
+                    )
+                    dto.deleted = True
+                dto.uid = uid
+                dto.uid_validity = validity
+                result.append(dto)
             return result
         except imaplib.IMAP4.error as exc:
             raise ProviderUnavailable(f"imap read failed: {type(exc).__name__}") from exc

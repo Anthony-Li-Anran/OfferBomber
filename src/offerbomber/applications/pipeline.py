@@ -22,7 +22,8 @@ from datetime import datetime, timedelta, timezone
 from email.utils import make_msgid
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from ..integrations.mcp.confirmations import ConfirmationStore
@@ -167,6 +168,7 @@ class ApplicationPipeline:
         resume_version_id: int | None = None,
         attachment_path: str | None = None,
         account_id: int | None = None,
+        profile_id: int | None = None,
     ) -> dict[str, Any]:
         """Create an immutable draft + approval token. No external side effects."""
         if channel == CHANNEL_EMAIL and not is_valid_email(recipient):
@@ -194,6 +196,7 @@ class ApplicationPipeline:
             "attachment_path": attachment_path,
             "attachment_sha256": attachment_sha,
             "account_id": account_id,
+            "profile_id": profile_id,
         }
         payload_hash = _sha256(_canonical(payload))
 
@@ -207,6 +210,10 @@ class ApplicationPipeline:
                 version = session.get(ResumeVersion, resume_version_id)
                 if version is None or getattr(version, "user_id", None) != self.user_id:
                     return {"ok": False, "error": "unauthorized_resume_version"}
+            if profile_id is not None:
+                profile = session.get(SearchProfile, profile_id)
+                if profile is None or getattr(profile, "user_id", None) != self.user_id:
+                    return {"ok": False, "error": "unauthorized_profile"}
             if app.status in {"DISCOVERED", "MATCHED", "FAILED"}:
                 self._transition(session, app, "PREPARING", detail="preparing application")
             self._transition(session, app, "READY", detail="draft ready for approval")
@@ -225,6 +232,7 @@ class ApplicationPipeline:
                 session.delete(existing)
             draft = ApplicationDraft(
                 application_id=application_id, user_id=self.user_id, account_id=account_id,
+                profile_id=profile_id,
                 channel=channel, recipient=recipient, subject=subject, body=body,
                 resume_version_id=resume_version_id, attachment_path=attachment_path,
                 attachment_sha256=attachment_sha or None, payload_hash=payload_hash,
@@ -286,6 +294,13 @@ class ApplicationPipeline:
         *,
         allow_write: bool = False,
     ) -> dict[str, Any]:
+        """Execute ONE explicitly human-approved action.
+
+        MANUAL is the default mode and must never block an approval that a
+        human already performed out-of-band. The durable token, plan hash,
+        attachment hash, duplicate check and recipient evidence remain binding.
+        A global pause only stops background automatic execution.
+        """
         record = self.confirmations.get_record(confirmation_token, user_id=self.user_id)
         if record is None or record.get("status") != "APPROVED":
             return {"ok": False, "error": "not_approved"}
@@ -299,10 +314,99 @@ class ApplicationPipeline:
         snapshot = dict(payload.get("preview", payload))
         if _sha256(_canonical(snapshot)) != record.get("plan_sha256"):
             return {"ok": False, "error": "plan_tampered"}
+        return self._execute(
+            snapshot, str(record.get("plan_sha256")), provider,
+            mode="MANUAL", confirmation_token=confirmation_token,
+        )
 
+    @staticmethod
+    def _draft_snapshot(draft: ApplicationDraft) -> dict[str, Any]:
+        return {
+            "application_id": draft.application_id,
+            "user_id": draft.user_id,
+            "channel": draft.channel,
+            "recipient": draft.recipient,
+            "subject": draft.subject,
+            "body": draft.body,
+            "resume_version_id": draft.resume_version_id,
+            "attachment_path": draft.attachment_path,
+            "attachment_sha256": draft.attachment_sha256 or "",
+            "account_id": draft.account_id,
+            "profile_id": getattr(draft, "profile_id", None),
+        }
+
+    def auto_run(self, *, max_items: int = 5, allow_write: bool = False) -> dict[str, Any]:
+        """Background AUTO executor. Every item needs a valid standing grant."""
+        if not allow_write:
+            return {"ok": False, "error": "write_not_allowed"}
+        with self.sessions() as session:
+            state = session.execute(
+                select(AutomationState).where(AutomationState.user_id == self.user_id)
+            ).scalar_one_or_none()
+            if state is None or state.paused or state.mode != "AUTO":
+                return {"ok": True, "sent": 0, "skipped": 0, "authorization": "AUTO_OFF"}
+            drafts = session.execute(
+                select(ApplicationDraft).where(
+                    ApplicationDraft.user_id == self.user_id,
+                    ApplicationDraft.status == "PENDING_APPROVAL",
+                    ApplicationDraft.channel == CHANNEL_EMAIL,
+                ).order_by(ApplicationDraft.id).limit(max(0, min(max_items, 20)))
+            ).scalars().all()
+        sent = skipped = 0
+        results: list[dict[str, Any]] = []
+        for draft in drafts:
+            snapshot = self._draft_snapshot(draft)
+            plan_hash = draft.payload_hash or ""
+            if not plan_hash or _sha256(_canonical(snapshot)) != plan_hash:
+                skipped += 1
+                results.append({"application_id": draft.application_id, "status": "plan_tampered"})
+                continue
+            with self.sessions() as session:
+                app = self._get_app(session, draft.application_id)
+                if app is None or app.status != "PENDING_APPROVAL":
+                    skipped += 1
+                    continue
+                if not self._reserve_quota(session, snapshot):
+                    skipped += 1
+                    results.append({
+                        "application_id": draft.application_id,
+                        "status": "authorization_denied",
+                    })
+                    continue
+            provider = None
+            if self.email_service is not None:
+                try:
+                    provider = self.email_service.provider(snapshot.get("account_id"))
+                except ProviderUnavailable:
+                    provider = None
+            outcome = self._execute(
+                snapshot, plan_hash, provider, mode="AUTO", confirmation_token="",
+                authorization="AUTO_GRANT", preauthorized=True,
+            )
+            if outcome.get("ok") and outcome.get("status") == "SUBMITTED":
+                sent += 1
+            else:
+                skipped += 1
+            results.append({
+                "application_id": draft.application_id,
+                "status": outcome.get("status", outcome.get("error")),
+            })
+        return {"ok": True, "sent": sent, "skipped": skipped, "authorization": "AUTO_GRANT", "results": results}
+
+    def _execute(
+        self,
+        snapshot: dict[str, Any],
+        plan_hash: str,
+        provider: EmailProvider | None,
+        *,
+        mode: str,
+        confirmation_token: str = "",
+        authorization: str = "HUMAN_TOKEN",
+        preauthorized: bool = False,
+    ) -> dict[str, Any]:
         application_id = int(snapshot["application_id"])
         channel = snapshot["channel"]
-        idempotency_key = f"app:{application_id}:{record.get('plan_sha256')}"
+        idempotency_key = f"app:{application_id}:{plan_hash}"
 
         with self.sessions() as session:
             app = self._get_app(session, application_id)
@@ -318,14 +422,14 @@ class ApplicationPipeline:
                 }
             if app.status != "PENDING_APPROVAL":
                 return {"ok": False, "error": "invalid_state"}
-            if not self._auto_allowed(
-                session, channel, application_id, snapshot.get("account_id")
-            ):
+            if mode == "AUTO" and not preauthorized and not self._auto_allowed(session, snapshot):
                 return {"ok": False, "error": "automation_paused"}
             self._transition(session, app, "SUBMITTING", detail="submitting approved draft")
             session.commit()
 
         if channel in MANUAL_CHANNELS:
+            if mode == "AUTO":
+                return {"ok": False, "error": "auto_manual_channel_denied"}
             with self.sessions() as session:
                 app = self._get_app(session, application_id)
                 self._transition(
@@ -335,7 +439,8 @@ class ApplicationPipeline:
                 draft = session.execute(
                     select(ApplicationDraft).where(
                         ApplicationDraft.user_id == self.user_id,
-                        ApplicationDraft.confirmation_token == confirmation_token,
+                        ApplicationDraft.application_id == application_id,
+                        ApplicationDraft.status == "PENDING_APPROVAL",
                     ).limit(1)
                 ).scalar_one_or_none()
                 if draft:
@@ -374,17 +479,39 @@ class ApplicationPipeline:
                     account_id=snapshot.get("account_id"),
                     application_id=application_id,
                     recipient=snapshot["recipient"], subject=snapshot["subject"],
-                    approved_payload_hash=record["plan_sha256"],
+                    approved_payload_hash=plan_hash,
                     attachment_sha256=attachment_sha or None,
                     rfc_message_id=rfc_message_id, idempotency_key=idempotency_key,
-                    send_status="APPROVED", attempt_count=0,
+                    send_status="PREPARED", attempt_count=0,
                     created_at=_now(), updated_at=_now(),
                 )
                 session.add(send_row)
-            send_row.send_status = "SENDING"
-            send_row.attempt_count += 1
-            send_row.updated_at = _now()
+                try:
+                    session.commit()
+                except IntegrityError:
+                    session.rollback()
+                    send_row = self._send_record(session, idempotency_key)
+                    if send_row is None:
+                        return {"ok": False, "error": "send_reservation_failed"}
+            # Conditional UPDATE is the atomic send reservation: two workers
+            # racing on the same application cannot both obtain SENDING.
+            claim = session.execute(
+                update(EmailSendRecord)
+                .where(
+                    EmailSendRecord.id == send_row.id,
+                    EmailSendRecord.user_id == self.user_id,
+                    EmailSendRecord.send_status.in_({"PREPARED", "APPROVED", "FAILED"}),
+                )
+                .values(
+                    send_status="SENDING",
+                    attempt_count=EmailSendRecord.attempt_count + 1,
+                    rfc_message_id=rfc_message_id,
+                    updated_at=_now(),
+                )
+            )
             session.commit()
+            if claim.rowcount != 1:
+                return {"ok": False, "error": "already_in_flight"}
 
         active_provider = provider
         if active_provider is None and self.email_service is not None:
@@ -409,7 +536,7 @@ class ApplicationPipeline:
             sent = active_provider.send(message, idempotency_key)
         except DeliveryUncertain as exc:
             return self._handle_uncertain(
-                application_id, idempotency_key, record["plan_sha256"], active_provider, str(exc),
+                application_id, idempotency_key, plan_hash, active_provider, str(exc),
                 rfc_message_id=rfc_message_id,
             )
         except (ProviderUnavailable, RecipientNotVerified, AttachmentUnavailable) as exc:
@@ -432,7 +559,8 @@ class ApplicationPipeline:
             draft = session.execute(
                 select(ApplicationDraft).where(
                     ApplicationDraft.user_id == self.user_id,
-                    ApplicationDraft.confirmation_token == confirmation_token,
+                    ApplicationDraft.application_id == application_id,
+                    ApplicationDraft.status == "PENDING_APPROVAL",
                 ).limit(1)
             ).scalar_one_or_none()
             if draft:
@@ -454,10 +582,12 @@ class ApplicationPipeline:
                     body_preview=message.body[:1000], application_id=application_id,
                     sent_at=_now(), created_at=_now(), updated_at=_now(),
                 ))
-            self._increment_daily(session)
+            if mode == "MANUAL":
+                self._increment_counters(session)
             session.commit()
         return {
             "ok": True, "application_id": application_id, "status": "SUBMITTED",
+            "authorization": authorization,
             "channel": channel, "external_id": sent.provider_message_id or rfc_message_id,
             "rfc_message_id": getattr(sent, "rfc_message_id", "") or rfc_message_id,
             "manual_action_required": False,
@@ -485,7 +615,7 @@ class ApplicationPipeline:
                 row.verified_at = _now() if verified else None
                 row.updated_at = _now()
             if verified:
-                self._increment_daily(session)
+                self._increment_counters(session)
             session.commit()
         return {
             "ok": verified, "application_id": application_id, "status": status,
@@ -527,7 +657,7 @@ class ApplicationPipeline:
                 EmailSendRecord.user_id == self.user_id,
                 EmailSendRecord.created_at >= _now() - timedelta(days=7),
                 EmailSendRecord.send_status.in_({
-                    "SENT", "UNKNOWN_DELIVERY", "NEEDS_REVIEW",
+                    "SENT", "SENDING", "UNKNOWN_DELIVERY", "NEEDS_REVIEW",
                 }),
                 EmailSendRecord.application_id.is_not(None),
             )
@@ -538,69 +668,163 @@ class ApplicationPipeline:
             and self._normalized_company(session, other_id) == company
         )
 
-    def _auto_allowed(
-        self, session, channel: str, application_id: int | None = None,
-        account_id: int | None = None,
-    ) -> bool:
+    @staticmethod
+    def _week_key(now: datetime) -> str:
+        return (now - timedelta(days=now.weekday())).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _scope_list(scope: dict[str, Any], key: str) -> set[str]:
+        values = scope.get(key, []) or []
+        if not isinstance(values, list):
+            return set()
+        return {str(v).strip().lower() for v in values}
+
+    def _matching_grant(self, session, snapshot: dict[str, Any]) -> AutomationGrant | None:
+        """Validate EVERY dimension of a standing authorization.
+
+        A grant is accepted only when user, account, profile, channel, job and
+        company scope, recipient evidence, expiration, revocation and all
+        limits agree. A missing or malformed scope entry is a denial.
+        """
         state = session.execute(
             select(AutomationState).where(AutomationState.user_id == self.user_id)
         ).scalar_one_or_none()
-        if state is None or state.paused or state.mode == "MANUAL":
-            return False
-        today = datetime.now().strftime("%Y-%m-%d")
-        if state.counter_date != today:
-            state.sent_today = 0
-            state.counter_date = today
-        if state.sent_today >= state.max_per_day:
-            return False
-        if state.mode == "ASSISTED":
-            return True
+        if state is None or state.paused or state.mode != "AUTO":
+            return None
+        if snapshot.get("channel") != CHANNEL_EMAIL:
+            return None
+        account_id = snapshot.get("account_id")
+        if account_id is None:
+            return None
+        application_id = int(snapshot["application_id"])
+        app = self._get_app(session, application_id)
+        if app is None or app.status != "PENDING_APPROVAL":
+            return None
+        job = session.get(Job, app.job_id)
+        recipient = str(snapshot.get("recipient", "")).strip().lower()
+        if job is None or not is_valid_email(recipient):
+            return None
+        # Recipient must be backed by job evidence, never model-supplied text.
+        if (job.recruitment_email or "").strip().lower() != recipient:
+            return None
+        company = (job.normalized_company or job.company or "").strip().lower()
         now = _now()
-        weekly_count = int(session.execute(
-            select(func.count(EmailSendRecord.id)).where(
-                EmailSendRecord.user_id == self.user_id,
-                EmailSendRecord.created_at >= now - timedelta(days=7),
-                EmailSendRecord.send_status.in_({
-                    "SENT", "UNKNOWN_DELIVERY", "NEEDS_REVIEW",
-                }),
+        grants = session.execute(
+            select(AutomationGrant).where(
+                AutomationGrant.user_id == self.user_id,
+                AutomationGrant.revoked_at.is_(None),
+                AutomationGrant.channel == snapshot["channel"],
+                AutomationGrant.account_id == account_id,
             )
-        ).scalar_one() or 0)
-        company = self._normalized_company(session, application_id)
-        stmt = select(AutomationGrant).where(
-            AutomationGrant.user_id == self.user_id,
-            AutomationGrant.revoked_at.is_(None),
-            AutomationGrant.channel == channel,
-        )
-        if account_id is not None:
-            stmt = stmt.where(AutomationGrant.account_id == account_id)
-        grants = session.execute(stmt).scalars().all()
+        ).scalars().all()
         for grant in grants:
             if grant.expires_at and grant.expires_at <= now:
                 continue
-            if grant.daily_limit and state.sent_today >= grant.daily_limit:
+            if grant.profile_id is not None and grant.profile_id != snapshot.get("profile_id"):
                 continue
-            if grant.weekly_limit and weekly_count >= grant.weekly_limit:
+            try:
+                scope = json.loads(grant.scope or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(scope, dict):
+                continue
+            allowed_jobs = scope.get("allowed_job_ids") or []
+            if allowed_jobs and job.id not in [int(x) for x in allowed_jobs]:
+                continue
+            excluded_jobs = scope.get("excluded_job_ids") or []
+            if job.id in [int(x) for x in excluded_jobs]:
+                continue
+            allowed_companies = self._scope_list(scope, "allowed_companies")
+            if allowed_companies and company not in allowed_companies:
+                continue
+            if company in self._scope_list(scope, "excluded_companies"):
+                continue
+            allowed_recipients = self._scope_list(scope, "allowed_recipients")
+            if allowed_recipients and recipient not in allowed_recipients:
+                continue
+            domains = self._scope_list(scope, "recipient_domains")
+            if domains and recipient.split("@")[-1] not in domains:
+                continue
+            if scope.get("profile_id") is not None and int(scope["profile_id"]) != snapshot.get("profile_id"):
+                continue
+            daily_cap = min(
+                int(state.max_per_day or 0),
+                int(grant.daily_limit or state.max_per_day or 0),
+            )
+            if daily_cap <= 0 or state.sent_today >= daily_cap:
+                continue
+            weekly_cap = int(grant.weekly_limit or daily_cap * 7)
+            if state.sent_week >= weekly_cap:
                 continue
             if (
                 grant.max_per_company > 0 and company
                 and self._company_send_count(session, company, application_id) >= grant.max_per_company
             ):
                 continue
-            return True
-        return False
+            return grant
+        return None
 
-    def _increment_daily(self, session) -> None:
+    def _auto_allowed(self, session, snapshot: dict[str, Any]) -> bool:
+        return self._matching_grant(session, snapshot) is not None
+
+    def _reserve_quota(self, session, snapshot: dict[str, Any]) -> bool:
+        """Atomically consume one daily+weekly slot under an active grant."""
+        grant = self._matching_grant(session, snapshot)
+        state = session.execute(
+            select(AutomationState).where(AutomationState.user_id == self.user_id)
+        ).scalar_one_or_none()
+        if grant is None or state is None:
+            return False
+        now = _now()
+        day = now.strftime("%Y-%m-%d")
+        week = self._week_key(now)
+        session.execute(
+            update(AutomationState)
+            .where(AutomationState.id == state.id, AutomationState.counter_date != day)
+            .values(sent_today=0, counter_date=day)
+        )
+        session.execute(
+            update(AutomationState)
+            .where(AutomationState.id == state.id, AutomationState.week_start != week)
+            .values(sent_week=0, week_start=week)
+        )
+        session.commit()
+        daily_cap = min(int(state.max_per_day), int(grant.daily_limit or state.max_per_day))
+        weekly_cap = int(grant.weekly_limit or daily_cap * 7)
+        claim = session.execute(
+            update(AutomationState)
+            .where(
+                AutomationState.id == state.id,
+                AutomationState.paused.is_(False),
+                AutomationState.mode == "AUTO",
+                AutomationState.sent_today < daily_cap,
+                AutomationState.sent_week < weekly_cap,
+            )
+            .values(
+                sent_today=AutomationState.sent_today + 1,
+                sent_week=AutomationState.sent_week + 1,
+                updated_at=now,
+            )
+        )
+        session.commit()
+        return claim.rowcount == 1
+
+    def _increment_counters(self, session) -> None:
         state = session.execute(
             select(AutomationState).where(AutomationState.user_id == self.user_id)
         ).scalar_one_or_none()
         if state is None:
             return
-        today = datetime.now().strftime("%Y-%m-%d")
-        if state.counter_date != today:
-            state.sent_today = 0
-            state.counter_date = today
-        state.sent_today += 1
-        state.updated_at = _now()
+        now = _now()
+        day = now.strftime("%Y-%m-%d")
+        week = self._week_key(now)
+        sent_today = 0 if state.counter_date != day else int(state.sent_today)
+        sent_week = 0 if state.week_start != week else int(state.sent_week)
+        state.sent_today = sent_today + 1
+        state.sent_week = sent_week + 1
+        state.counter_date = day
+        state.week_start = week
+        state.updated_at = now
 
     def set_mode(self, mode: str, *, max_per_day: int = 0, paused: bool | None = None) -> dict[str, Any]:
         if mode not in {"MANUAL", "ASSISTED", "AUTO"}:

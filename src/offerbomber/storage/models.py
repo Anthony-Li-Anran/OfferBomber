@@ -608,6 +608,7 @@ class ApplicationDraft(Base, TimestampMixin):
         ForeignKey("applications.id", ondelete="CASCADE"), nullable=False, index=True
     )
     account_id: Mapped[int | None] = mapped_column(ForeignKey("email_accounts.id", ondelete="SET NULL"))
+    profile_id: Mapped[int | None] = mapped_column(ForeignKey("search_profiles.id", ondelete="SET NULL"))
     channel: Mapped[str] = mapped_column(String(40), nullable=False)
     recipient: Mapped[str] = mapped_column(String(300), default="", nullable=False)
     subject: Mapped[str] = mapped_column(String(500), default="", nullable=False)
@@ -632,6 +633,8 @@ class AutomationState(Base, TimestampMixin):
     max_per_day: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     sent_today: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     counter_date: Mapped[str | None] = mapped_column(String(10))  # YYYY-MM-DD local date
+    sent_week: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    week_start: Mapped[str | None] = mapped_column(String(10))  # YYYY-MM-DD Monday
 
 
 class DiscoveryRun(Base, TimestampMixin):

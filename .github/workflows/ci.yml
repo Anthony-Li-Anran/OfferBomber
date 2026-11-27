@@ -22,11 +22,21 @@ jobs:
       - name: Install project and dev dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e .
-          python -m pip install pytest pytest-asyncio respx httpx
+          python -m pip install -e ".[dev]"
+          python -m pip install respx httpx
+          python -c "import keyring; print('keyring', keyring.__version__)"
 
       - name: Check imports (compileall)
         run: python -m compileall -q src
+
+      - name: Fresh install smoke test
+        run: |
+          workdir=$(mktemp -d)
+          cd "$workdir"
+          offerbomber --help > /dev/null
+          offerbomber init
+          offerbomber doctor
+          offerbomber agent status
 
       - name: Check tracked files for obvious secrets
         run: |
@@ -70,13 +80,13 @@ jobs:
           OFFERBOMBER_DB_URL: sqlite:///${{ github.workspace }}/.ci-migrations.db
         run: |
           python -m alembic upgrade head
-          python -c "import sqlite3; c=sqlite3.connect('.ci-migrations.db'); t={r[0] for r in c.execute(\"select name from sqlite_master where type='table'\")}; required={'mcp_confirmations','resume_versions','search_profiles','email_accounts','email_sync_cursors','email_send_records','automation_grants','application_drafts','automation_states','discovery_runs'}; assert required <= t, required - t; print('migration schema OK')"
+          python -c "import sqlite3; c=sqlite3.connect('.ci-migrations.db'); t={r[0] for r in c.execute(\"select name from sqlite_master where type='table'\")}; required={'mcp_confirmations','resume_versions','search_profiles','email_accounts','email_sync_cursors','email_send_records','automation_grants','application_drafts','automation_states','discovery_runs'}; assert required <= t, required - t; cols={r[1] for r in c.execute('pragma table_info(automation_states)')}; assert {'sent_week','week_start'} <= cols; assert 'profile_id' in {r[1] for r in c.execute('pragma table_info(application_drafts)')}; print('migration schema OK')"
           python -m alembic downgrade base
 
-      - name: Run universal mail protocol tests
+      - name: Run universal mail protocol and release-candidate regressions
         env:
           PYTHONPATH: ${{ github.workspace }}/src
-        run: python -m pytest -q tests/test_phase41_email.py tests/test_phase41_protocol.py
+        run: python -m pytest -q tests/test_phase41_email.py tests/test_phase41_protocol.py tests/test_release_050rc1.py
 
       - name: Run test suite
         env:

@@ -1,6 +1,6 @@
 # OfferBomber
 
-Local-first, general-purpose AI job-hunting agent. Any user can install it, define their own JobSearchProfile (any industry/role/region/language), discover and match real jobs, generate tailored resumes, prepare and (after human approval) submit applications, track recruitment replies, and get daily reports. Version 0.4.0 — Phases 1–6 implemented. No occupational, school, city or employer assumptions are hardcoded; all preferences live in user-owned configuration.
+Local-first, general-purpose AI job-hunting agent. Any user can install it, define their own JobSearchProfile (any industry/role/region/language), discover and match real jobs, generate tailored resumes, prepare and (after human approval) submit applications, track recruitment replies, and get daily reports. Version 0.5.0rc1 — Phases 1–6 implemented and release-candidate hardened. No occupational, school, city or employer assumptions are hardcoded; all preferences live in user-owned configuration.
 
 ## Status
 
@@ -44,6 +44,8 @@ offerbomber agent worker --cycles 1    # bounded local task execution
 The credentials are stored in the OS keyring by default. If no keyring is available,
 choose the `file` backend; the JSON file is written with `0600` permissions on POSIX.
 No authorization code or access token is ever written to `config.yaml` or the database.
+
+For QQ / Foxmail: enable IMAP/SMTP in webmail → Account → Security, generate a 16-character authorization code (not the login password), then run `offerbomber email setup`, pick the `qq` preset (auto-detected from the address), and choose the keyring or protected file backend. For 163 / 126: enable IMAP/SMTP and generate an app password in webmail settings, then pick the `163` or `126` preset. Verify with `offerbomber email doctor`; if the provider rejects the code, the command reports a specific failure instead of claiming success. Outlook uses the OAUTHBEARER/XOAUTH2 protocol adapter, but the interactive OAuth login and token-refresh wizard is **not implemented**; a valid access token must currently be supplied by the user.
 
 ### MCP security model (Phase 3.3)
 
@@ -187,7 +189,7 @@ The full 25-table task-book schema plus `resume_imports` and the FTS5 virtual ta
 ## Tests
 
 ```bash
-PYTHONPATH=src pytest tests/ -q        # 191 passed, 1 skipped (verified 2026-11-27, Phase 4.1)
+PYTHONPATH=src pytest tests/ -q        # 207 passed, 1 skipped (verified 2026-11-27, 0.5.0rc1)
 # The single skip is the real-Gmail integration test, enabled only with explicit
 # user authorization (OFFERBOMBER_LIVE_GMAIL_TEST=1). No mock is counted as real.
 ```
@@ -204,6 +206,8 @@ Coverage includes Chinese dedup, malformed source isolation, single-record isola
 - Reactive Resume generation requires a real API key and a source resume id; automated PDF checks cannot certify visual layout — human preview is required.
 - Email sending, applications, reports and scheduling ARE implemented locally. Gmail is only an optional provider; QQ, 163, 126, Outlook, 139, 189 and custom IMAP/SMTP accounts are configured with `offerbomber email setup` and stored in the OS keyring (or an explicit protected local file). Credentials are never written to config, SQLite or MCP output; real sends still require human approval. The MCP server is implemented (36 tools, stdio transport).
 - Recruitment email classification, thread association and event extraction are implemented. Low-confidence or unassociated messages enter the human-review queue instead of changing application state.
+- AUTO mode is off by default. A background worker sends only when a valid, revocable, scope-limited `AutomationGrant` exists; MANUAL mode still honours an explicit human-approved token and a global pause never cancels that single approved action. A 1000-message backlog, a failure in the middle of a batch, UIDVALIDITY changes, duplicate sync and user/account isolation are covered by loopback protocol tests.
+- No real external mailbox, real recipient, Microsoft Graph login or host MCP session was used in this release candidate; those remain unverified and are never reported as passing.
 
 ## License
 

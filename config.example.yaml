@@ -1,3 +1,4 @@
+# OfferBomber 0.5.0rc1 example configuration.
 # Capability note: fields marked [NOT IMPLEMENTED] are configuration placeholders
 # for later phases. They do not enable any working feature in this release.
 # Run `offerbomber doctor` for the authoritative list.

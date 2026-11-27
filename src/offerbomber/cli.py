@@ -1106,14 +1106,19 @@ def email_setup(
     config: Path = typer.Option(None, "--config"),
 ) -> None:
     """Interactively add a mailbox using a verified provider preset."""
-    from .applications.email_presets import PRESETS
+    from .applications.email_presets import PRESETS, preset_for_address
     from .applications.email_provider import CredentialStore
-    from .applications.email_service import EmailService
 
     ctx = _require_config(config)
-    address = typer.prompt("Email address")
+    address = typer.prompt("Email address").strip()
+    detected = preset_for_address(address)
+    detected_key = detected.key if detected else ""
     keys = ", ".join(PRESETS.keys())
-    preset_key = typer.prompt(f"Preset ({keys}, or blank for manual)", default="").strip().lower()
+    if detected_key:
+        typer.echo(f"Detected preset: {detected_key} ({detected.setup_note})")
+    preset_key = typer.prompt(
+        f"Preset ({keys}, or blank for manual)", default=detected_key
+    ).strip().lower()
     if preset_key and preset_key not in PRESETS:
         raise typer.BadParameter(f"unknown preset; choose one of: {keys}")
     preset = PRESETS.get(preset_key)
@@ -1128,31 +1133,65 @@ def email_setup(
         incoming = {
             "protocol": "imap",
             "host": typer.prompt("IMAP host"),
-            "port": int(typer.prompt("IMAP port", default="993")),
+            "port": typer.prompt("IMAP port", default=993, type=int),
             "security": typer.prompt("IMAP security (ssl/starttls)", default="ssl"),
             "folder": "INBOX", "sent_folder": "Sent",
         }
         outgoing = {
             "protocol": "smtp",
             "host": typer.prompt("SMTP host"),
-            "port": int(typer.prompt("SMTP port", default="465")),
+            "port": typer.prompt("SMTP port", default=465, type=int),
             "security": typer.prompt("SMTP security (ssl/starttls)", default="ssl"),
         }
         method = typer.prompt("Auth method (app_password/oauth2)", default="app_password")
         credential_ref = typer.prompt("Credential reference", default="OFFERBOMBER_MAIL_CREDENTIAL")
 
-    backend = typer.prompt("Credential store (keyring/file)", default="keyring")
-    token = typer.prompt("Authorization code or OAuth access token", hide_input=True)
+    if method == "oauth2":
+        typer.echo(
+            "OUTLOOK OAUTH STATUS: protocol adapter (OAUTHBEARER/XOAUTH2) is implemented, "
+            "but the full interactive OAuth login and refresh wizard is NOT implemented. "
+            "You must obtain a valid access token yourself; it is stored only as a secret."
+        )
+    store = CredentialStore()
+    backend = typer.prompt("Credential store (keyring/file)", default="keyring").strip().lower()
+    if backend not in {"keyring", "file"}:
+        raise typer.BadParameter("credential store must be keyring or file")
+    if backend == "keyring" and not store.keyring_available():
+        typer.echo("System keyring is unavailable in this environment.")
+        if not typer.confirm("Use a 0600-permission local credential file instead?", default=False):
+            raise typer.Exit(code=1)
+        backend = "file"
+    if backend == "file":
+        typer.echo(
+            "Credentials will be stored in a local file with owner-only permissions. "
+            "Never commit ~/.offerbomber to Git."
+        )
+    token = typer.prompt("Authorization code (not the mailbox login password)", hide_input=True)
     secret = {"username": address, "password": token} if method != "oauth2" else {
         "username": address, "access_token": token,
     }
-    CredentialStore().store(credential_ref, secret, backend=backend)
+    try:
+        store.store(credential_ref, secret, backend=backend)
+    except Exception as exc:
+        _echo_json({"ok": False, "error": "credential_store_failed", "message": str(exc)})
+        ctx.close()
+        raise typer.Exit(code=1)
     service = _email_service(ctx, user)
     result = service.add_account(
         address, preset=preset_key, incoming=incoming, outgoing=outgoing,
         auth_method=method, credential_ref=credential_ref, is_default=True,
     )
-    _echo_json({"ok": True, "account": result, "credential_backend": backend})
+    health = None
+    try:
+        health = service.health(result["account_id"])
+    except Exception as exc:  # configuration is saved; probing is diagnostic only
+        health = {"ok": False, "detail": type(exc).__name__}
+    _echo_json({
+        "ok": True, "account": result, "credential_backend": backend, "check": health,
+        "hint": "" if health and health.get("ok") else (
+            "Enable IMAP/SMTP third-party client access and re-run 'offerbomber email doctor'."
+        ),
+    })
     ctx.close()
 
 
