@@ -46,11 +46,12 @@ model_app = typer.Typer(help="Model provider diagnostics")
 mcp_app = typer.Typer(help="Human approval of pending MCP write operations")
 campaign_app = typer.Typer(help="General-purpose job-search campaigns (Phase 4-6)")
 agent_app = typer.Typer(help="Matching, applications, feedback and daily reports")
+email_app = typer.Typer(help="Provider-agnostic mailbox setup and diagnostics")
 for sub_app, name in (
     (jobs_app, "jobs"), (profile_app, "profile"), (experience_app, "experience"),
     (fact_app, "fact"), (search_app, "search"), (resume_app, "resume"),
     (model_app, "model"), (mcp_app, "mcp"), (campaign_app, "campaign"),
-    (agent_app, "agent"),
+    (agent_app, "agent"), (email_app, "email"),
 ):
     app.add_typer(sub_app, name=name)
 
@@ -1085,4 +1086,245 @@ def agent_status(
     ctx = _require_config(config)
     store = ConfirmationStore(Path(resolve_db_path(ctx.settings)), session_factory=ctx.sessions)
     _echo_json(ApplicationPipeline(ctx.sessions, store, user_id=user).status())
+    ctx.close()
+
+
+# --------------------------------------------------------------------------
+# Provider-agnostic email configuration (Phase 4.1)
+# --------------------------------------------------------------------------
+
+
+def _email_service(ctx: AppContext, user: str):
+    from .applications.email_service import EmailService
+
+    return EmailService(ctx.sessions, ctx.settings, user_id=user)
+
+
+@email_app.command("setup")
+def email_setup(
+    user: str = typer.Option("default", "--user"),
+    config: Path = typer.Option(None, "--config"),
+) -> None:
+    """Interactively add a mailbox using a verified provider preset."""
+    from .applications.email_presets import PRESETS
+    from .applications.email_provider import CredentialStore
+    from .applications.email_service import EmailService
+
+    ctx = _require_config(config)
+    address = typer.prompt("Email address")
+    keys = ", ".join(PRESETS.keys())
+    preset_key = typer.prompt(f"Preset ({keys}, or blank for manual)", default="").strip().lower()
+    if preset_key and preset_key not in PRESETS:
+        raise typer.BadParameter(f"unknown preset; choose one of: {keys}")
+    preset = PRESETS.get(preset_key)
+    if preset:
+        incoming = preset.incoming.__dict__.copy()
+        outgoing = preset.outgoing.__dict__.copy()
+        method = preset.auth.method
+        credential_ref = preset.auth.credential_ref
+        typer.echo(preset.setup_note)
+        typer.echo(f"Settings source: {preset.source_url} ({preset.verification})")
+    else:
+        incoming = {
+            "protocol": "imap",
+            "host": typer.prompt("IMAP host"),
+            "port": int(typer.prompt("IMAP port", default="993")),
+            "security": typer.prompt("IMAP security (ssl/starttls)", default="ssl"),
+            "folder": "INBOX", "sent_folder": "Sent",
+        }
+        outgoing = {
+            "protocol": "smtp",
+            "host": typer.prompt("SMTP host"),
+            "port": int(typer.prompt("SMTP port", default="465")),
+            "security": typer.prompt("SMTP security (ssl/starttls)", default="ssl"),
+        }
+        method = typer.prompt("Auth method (app_password/oauth2)", default="app_password")
+        credential_ref = typer.prompt("Credential reference", default="OFFERBOMBER_MAIL_CREDENTIAL")
+
+    backend = typer.prompt("Credential store (keyring/file)", default="keyring")
+    token = typer.prompt("Authorization code or OAuth access token", hide_input=True)
+    secret = {"username": address, "password": token} if method != "oauth2" else {
+        "username": address, "access_token": token,
+    }
+    CredentialStore().store(credential_ref, secret, backend=backend)
+    service = _email_service(ctx, user)
+    result = service.add_account(
+        address, preset=preset_key, incoming=incoming, outgoing=outgoing,
+        auth_method=method, credential_ref=credential_ref, is_default=True,
+    )
+    _echo_json({"ok": True, "account": result, "credential_backend": backend})
+    ctx.close()
+
+
+@email_app.command("add")
+def email_add(
+    account: str,
+    preset: str = typer.Option("", "--preset"),
+    credential_ref: str = typer.Option("", "--credential-ref"),
+    method: str = typer.Option("app_password", "--method"),
+    user: str = typer.Option("default", "--user"),
+    config: Path = typer.Option(None, "--config"),
+) -> None:
+    """Add or update a mailbox without changing application code."""
+    from .applications.email_presets import PRESETS
+
+    ctx = _require_config(config)
+    if preset and preset not in PRESETS:
+        raise typer.BadParameter(f"unknown preset; choose one of: {', '.join(PRESETS)}")
+    item = PRESETS.get(preset)
+    service = _email_service(ctx, user)
+    result = service.add_account(
+        account, preset=preset,
+        incoming=(item.incoming.__dict__ if item else {}),
+        outgoing=(item.outgoing.__dict__ if item else {}),
+        auth_method=(item.auth.method if item else method),
+        credential_ref=credential_ref or (item.auth.credential_ref if item else ""),
+    )
+    _echo_json({"ok": True, "account": result})
+    ctx.close()
+
+
+@email_app.command("list")
+def email_list(
+    user: str = typer.Option("default", "--user"),
+    config: Path = typer.Option(None, "--config"),
+) -> None:
+    """List configured mailboxes. Credentials are never displayed."""
+    ctx = _require_config(config)
+    _echo_json(_email_service(ctx, user).status())
+    ctx.close()
+
+
+@email_app.command("doctor")
+def email_doctor(
+    user: str = typer.Option("default", "--user"),
+    config: Path = typer.Option(None, "--config"),
+) -> None:
+    """Probe each configured mailbox and report capabilities."""
+    ctx = _require_config(config)
+    _echo_json(_email_service(ctx, user).status(probe=True))
+    ctx.close()
+
+
+@email_app.command("test")
+def email_test(
+    user: str = typer.Option("default", "--user"),
+    confirm_self: bool = typer.Option(False, "--confirm-self", help="Required for a real send"),
+    config: Path = typer.Option(None, "--config"),
+) -> None:
+    """Send a test message to the configured address itself only."""
+    from .applications.email_provider import PreparedMessage
+
+    ctx = _require_config(config)
+    service = _email_service(ctx, user)
+    accounts = service.list_accounts()
+    if not accounts:
+        _echo_json({"ok": False, "error": "no_email_account"})
+    elif not confirm_self:
+        _echo_json({"ok": False, "error": "confirmation_required", "hint": "pass --confirm-self"})
+    else:
+        account = accounts[0]["email"]
+        sent = service.send(
+            PreparedMessage(
+                to=account, subject="OfferBomber mailbox test",
+                body="This is an OfferBomber self-test message.", from_address=account,
+            ),
+            idempotency_key=f"selftest:{user}:{accounts[0]['account_id']}",
+        )
+        _echo_json({"ok": True, "provider_message_id": sent.provider_message_id})
+    ctx.close()
+
+
+@email_app.command("disconnect")
+def email_disconnect(
+    account_id: int,
+    user: str = typer.Option("default", "--user"),
+    config: Path = typer.Option(None, "--config"),
+) -> None:
+    """Remove a mailbox and its credential reference. Does not delete mail."""
+    ctx = _require_config(config)
+    _echo_json(_email_service(ctx, user).disconnect(account_id))
+    ctx.close()
+
+
+# --------------------------------------------------------------------------
+# Real bounded task execution (Phase 4.1)
+# --------------------------------------------------------------------------
+
+
+def _toolkit(ctx: AppContext, user: str):
+    from .integrations.mcp.toolkit import McpToolkit
+
+    return McpToolkit(ctx, user_id=user)
+
+
+@agent_app.command("run-once")
+def agent_run_once(
+    max_tasks: int = typer.Option(5, "--max-tasks", min=1, max=50),
+    user: str = typer.Option("default", "--user"),
+    config: Path = typer.Option(None, "--config"),
+) -> None:
+    """Execute at most N due tasks with real handlers, then exit."""
+    ctx = _require_config(config)
+    _echo_json(_toolkit(ctx, user).run_tasks(max_tasks=max_tasks))
+    ctx.close()
+
+
+@agent_app.command("worker")
+def agent_worker(
+    max_tasks: int = typer.Option(5, "--max-tasks", min=1, max=50),
+    cycles: int = typer.Option(100, "--cycles", min=1, max=10000),
+    interval_seconds: float = typer.Option(5.0, "--interval", min=0.1),
+    max_runtime_seconds: float = typer.Option(600.0, "--max-runtime", min=1.0),
+    user: str = typer.Option("default", "--user"),
+    config: Path = typer.Option(None, "--config"),
+) -> None:
+    """Bounded foreground worker: crash recovery, retries and graceful exit."""
+    import time
+
+    ctx = _require_config(config)
+    toolkit = _toolkit(ctx, user)
+    toolkit._email.ensure_config_accounts()
+    started = time.monotonic()
+    stopped = False
+    try:
+        for _ in range(cycles):
+            if stopped or time.monotonic() - started >= max_runtime_seconds:
+                break
+            result = toolkit.run_tasks(max_tasks=max_tasks)
+            _echo_json(result)
+            if result.get("executed", 0) == 0:
+                time.sleep(min(interval_seconds, max(0.0, max_runtime_seconds - (time.monotonic() - started))))
+    except KeyboardInterrupt:
+        stopped = True
+    _echo_json({"ok": True, "stopped": stopped, "elapsed_seconds": round(time.monotonic() - started, 2)})
+    ctx.close()
+
+
+@agent_app.command("schedule")
+def agent_schedule(
+    include_send_queue: bool = typer.Option(False, "--include-send-queue"),
+    user: str = typer.Option("default", "--user"),
+    config: Path = typer.Option(None, "--config"),
+) -> None:
+    """Install recurring tasks. Real email sending stays opt-in and approval-bound."""
+    from .scheduling.task_queue import TaskQueue
+
+    ctx = _require_config(config)
+    queue = TaskQueue(ctx.sessions, user_id=user)
+    created: list[dict] = []
+    specs = [
+        ("DISCOVER_JOBS", {"platform": "", "max_companies": 10}, ctx.settings.discovery.interval_hours * 60),
+        ("SYNC_EMAIL", {"limit": 50}, ctx.settings.email.sync_minutes),
+        ("CHECK_EVENTS", {}, 30),
+        ("DAILY_REPORT", {"days": 1}, 24 * 60),
+    ]
+    if include_send_queue:
+        specs.append(("PROCESS_SEND_QUEUE", {}, 30))
+    for task_type, payload, interval in specs:
+        created.append(queue.enqueue(
+            task_type, payload, schedule_key=f"{user}:{task_type}",
+            interval_minutes=max(1, interval),
+        ))
+    _echo_json({"ok": True, "scheduled": created, "auto_send": include_send_queue})
     ctx.close()

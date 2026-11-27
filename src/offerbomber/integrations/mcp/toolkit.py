@@ -33,6 +33,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from ...app import AppContext, resolve_db_path
+from ...applications.email_service import EmailService
 from ...config import CompanySource
 from ...core.discovery_service import DiscoveryService
 from ...core.job_analysis import DeterministicJobAnalyzer, JobRequirements
@@ -79,6 +80,11 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def _run_coroutine(coro):
     """Run a coroutine even when called from inside a running event loop.
 
@@ -105,7 +111,11 @@ class McpToolkit:
         # table is created idempotently on init.
         db_path = Path(resolve_db_path(ctx.settings))
         self._confirmations = ConfirmationStore(db_path, session_factory=ctx.sessions)
+        self._email = EmailService(ctx.sessions, ctx.settings, user_id=user_id)
         self._ensure_phase46_schema()
+
+    def _email_service(self) -> EmailService:
+        return self._email
 
     def _ensure_phase46_schema(self) -> None:
         """Idempotently create Phase 4-6 tables for databases initialized before
@@ -113,15 +123,17 @@ class McpToolkit:
         data; Alembic remains the canonical migration path for schema changes.
         """
         from ...storage.models import (
-            ApplicationDraft, AutomationState, DiscoveryRun, EmailAccount,
-            EmailTemplate, SearchProfile,
+            ApplicationDraft, AutomationGrant, AutomationState, DiscoveryRun,
+            EmailAccount, EmailMessage, EmailSendRecord, EmailSyncCursor,
+            EmailTemplate, RecruitmentEvent, SearchProfile,
         )
 
         with self.ctx.session() as session:
             bind = session.get_bind()
             for model in (
                 SearchProfile, EmailAccount, EmailTemplate, ApplicationDraft,
-                AutomationState, DiscoveryRun,
+                AutomationState, DiscoveryRun, EmailSyncCursor, EmailSendRecord,
+                AutomationGrant, EmailMessage, RecruitmentEvent,
             ):
                 try:
                     model.__table__.create(bind=bind, checkfirst=True)
@@ -155,6 +167,21 @@ class McpToolkit:
         application or email is sent. A failing source is isolated.
         """
         targets: list[CompanySource] = list(self.ctx.settings.discovery.companies)
+        with self.ctx.session() as session:
+            from ...storage.models import JobSource
+            persisted = session.execute(
+                select(JobSource).where(JobSource.enabled.is_(True))
+            ).scalars().all()
+            known = {(t.platform, t.token) for t in targets}
+            for source in persisted:
+                if (source.platform, source.board_token) in known:
+                    continue
+                if source.platform not in {"greenhouse", "lever", "ashby", "official_careers"}:
+                    continue
+                targets.append(CompanySource(
+                    platform=source.platform, token=source.board_token,
+                    name=source.board_url or source.board_token,
+                ))
         if platform:
             targets = [c for c in targets if c.platform == platform]
             if not targets:
@@ -166,7 +193,12 @@ class McpToolkit:
             targets = targets[: min(max_companies, 50)]
 
         async def _run() -> dict[str, Any]:
-            service = DiscoveryService(self.ctx.settings, self.ctx.sessions)
+            try:
+                service = DiscoveryService(
+                    self.ctx.settings, self.ctx.sessions, user_id=self.user_id
+                )
+            except TypeError:
+                service = DiscoveryService(self.ctx.settings, self.ctx.sessions)
             try:
                 stats = await service.run(targets)
             finally:
@@ -856,7 +888,41 @@ class McpToolkit:
             result = _run_coroutine(
                 service.discover(profile, max_companies=max(1, min(max_companies, 100)))
             )
-            return _ok(result.as_dict())
+            payload = result.as_dict()
+            from ...scheduling.task_queue import TaskQueue
+            from ...storage import repositories as repo
+            from ...storage.models import Company, DiscoveryRun, JobSource
+
+            queue = TaskQueue(self.ctx.sessions, user_id=self.user_id)
+            with self.ctx.session() as session:
+                for candidate in result.candidates:
+                    company = repo.get_or_create_company(session, candidate.name)
+                    company.verification_status = candidate.verification_status
+                    company.verification_evidence = candidate.evidence[:4000]
+                    if candidate.verified:
+                        company.verified_at = _now()
+                        company.failure_count = 0
+                        source = repo.get_or_create_source(
+                            session, company, candidate.platform,
+                            candidate.board_token or candidate.careers_url,
+                            candidate.careers_url,
+                        )
+                        queue.enqueue(
+                            "DISCOVER_JOBS", {"platform": candidate.platform},
+                            schedule_key=f"{self.user_id}:company:{source.id}",
+                            interval_minutes=max(60, self.ctx.settings.discovery.interval_hours * 60),
+                        )
+                    else:
+                        company.failure_count = int(company.failure_count or 0) + 1
+                session.add(DiscoveryRun(
+                    user_id=self.user_id, profile_id=profile_id,
+                    run_type="COMPANY_DISCOVERY", status="COMPLETED",
+                    stats=json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                    created_at=_now(), updated_at=_now(),
+                ))
+                session.commit()
+            payload["persisted_sources"] = len(result.verified)
+            return _ok(payload)
         except Exception as exc:
             return _fail("discovery_failed", f"{type(exc).__name__}: {exc}")
         finally:
@@ -965,7 +1031,10 @@ class McpToolkit:
     def _pipeline(self):
         from ...applications.pipeline import ApplicationPipeline
 
-        return ApplicationPipeline(self.ctx.sessions, self._confirmations, user_id=self.user_id)
+        return ApplicationPipeline(
+            self.ctx.sessions, self._confirmations,
+            user_id=self.user_id, email_service=self._email,
+        )
 
     def list_application_candidates(self, limit: int = 20) -> dict[str, Any]:
         """[L0 只读] 列出可申请的岗位候选(已匹配、未被排除、未重复投递)。"""
@@ -976,7 +1045,9 @@ class McpToolkit:
             candidates = []
             for j in rows:
                 app = session.execute(
-                    select(Application).where(Application.job_id == j.id)
+                    select(Application).where(
+                        Application.user_id == self.user_id, Application.job_id == j.id
+                    )
                 ).scalar_one_or_none()
                 candidates.append({
                     "job_id": j.id, "title": j.title, "company": j.company,
@@ -1024,7 +1095,15 @@ class McpToolkit:
 
     def approve_application(self, confirmation_token: str, allow_write: bool = False) -> dict[str, Any]:
         """[L2 写入] 消费已由人类 CLI 批准的令牌,提交申请。模型调用本身不构成批准。"""
-        return self._pipeline().submit(confirmation_token, allow_write=allow_write)
+        snapshot = self.preview_application(confirmation_token).get("preview", {})
+        account_id = snapshot.get("account_id") if isinstance(snapshot, dict) else None
+        try:
+            provider = self._email.provider(account_id)
+        except Exception:
+            provider = None
+        return self._pipeline().submit(
+            confirmation_token, provider, allow_write=allow_write
+        )
 
     def application_status(self, application_id: int | None = None) -> dict[str, Any]:
         """[L0 只读] 查询申请状态与自动化开关。"""
@@ -1033,59 +1112,21 @@ class McpToolkit:
     # ---------- email / inbox (L0 read / L1 sync) ----------
 
     def email_connect_status(self) -> dict[str, Any]:
-        """[L0 只读] 查询邮箱连接状态。不返回任何凭证。"""
-        with self.ctx.session() as session:
-            rows = session.execute(
-                select(EmailAccount).where(EmailAccount.user_id == self.user_id)
-            ).scalars().all()
-            return _ok({
-                "accounts": [
-                    {"provider": a.provider, "email": a.email, "status": a.status}
-                    for a in rows
-                ],
-                "note": "Credentials are never stored in the database.",
-            })
+        """[L0 只读] 查询所有已配置邮箱的连接与能力状态。不返回任何凭证。"""
+        return _ok(self._email.status())
 
     def inbox_sync(self, since_iso: str = "", limit: int = 50) -> dict[str, Any]:
-        """[L1 受控外部操作] 增量同步招聘邮件,分类+关联;无法关联进人工队列,不擅自改状态。"""
-        from ...applications.email_provider import GmailOAuthProvider, ProviderUnavailable
-        from ...feedback.sync import InboxSyncService
-
-        provider = GmailOAuthProvider()
-        try:
-            authorized = provider.is_authorized()
-        except Exception:
-            authorized = False
-        if not authorized:
-            return _fail("mail_not_authorized", "configure OFFERBOMBER_GMAIL_CREDENTIALS first")
-        service = InboxSyncService(self.ctx.sessions, user_id=self.user_id)
-        return service.sync(provider, since_iso=since_iso or None, limit=limit)
+        """[L1 受控] 通过统一邮箱服务增量同步;不硬编码 Gmail。"""
+        result = self._email.sync_inbox(since_iso=since_iso or None, limit=limit)
+        return _ok(result) if result.get("ok") else _fail(result.get("error", "sync_failed"), result.get("message", ""))
 
     def classify_recruitment_email(self, subject: str, body: str) -> dict[str, Any]:
-        """[L0 只读] 对招聘邮件做确定性分类(中英文),仅供人类/宿主参考,不单独改状态。"""
-        from ...feedback.classifier import EmailClassifier
-
-        return _ok(EmailClassifier().classify(subject, body).as_dict())
+        """[L0 只读] 中英文招聘邮件分类,仅返回分类结果,不单独改状态。"""
+        return _ok(self._email.classify(subject, body))
 
     def interviews_list(self) -> dict[str, Any]:
-        """[L0 只读] 列出面试/笔试事件(含时区与是否已确认)。"""
-        from ...storage.models import RecruitmentEvent
-
-        with self.ctx.session() as session:
-            events = session.execute(
-                select(RecruitmentEvent).order_by(RecruitmentEvent.id)
-            ).scalars().all()
-            return _ok({
-                "events": [
-                    {
-                        "id": e.id, "type": e.event_type, "company": e.company,
-                        "title": e.title,
-                        "starts_at": e.starts_at.isoformat() if e.starts_at else None,
-                        "timezone": e.timezone, "confirmed": bool(e.confirmed),
-                    }
-                    for e in events
-                ]
-            })
+        """[L0 只读] 列出当前用户的面试/笔试事件。"""
+        return _ok({"events": self._email.list_events()})
 
     # ---------- scheduler / report / system (L0 / L1) ----------
 
@@ -1095,11 +1136,94 @@ class McpToolkit:
 
         return TaskQueue(self.ctx.sessions, user_id=self.user_id).list_tasks(limit=limit)
 
+    def _task_handlers(self) -> dict[str, Any]:
+        """Wire every scheduled task type to a real local business service."""
+
+        def discover(payload: dict[str, Any]) -> dict[str, Any]:
+            return self.discover_jobs(
+                platform=str(payload.get("platform", "")),
+                max_companies=int(payload.get("max_companies", 0)),
+            )
+
+        def match(payload: dict[str, Any]) -> dict[str, Any]:
+            profile_id = payload.get("profile_id")
+            if profile_id is None:
+                return _fail("profile_id_required", "match task needs profile_id")
+            return self.match_jobs(
+                int(profile_id), payload.get("job_id"), int(payload.get("limit", 20))
+            )
+
+        def prepare(payload: dict[str, Any]) -> dict[str, Any]:
+            limit = max(1, min(int(payload.get("limit", 5)), 20))
+            candidates = self.list_application_candidates(limit=limit).get("candidates", [])
+            prepared: list[dict[str, Any]] = []
+            for item in candidates:
+                if not item.get("eligible") or item.get("application_status") in {
+                    "PENDING_APPROVAL", "SUBMITTED", "MANUAL_ACTION_REQUIRED",
+                }:
+                    continue
+                result = self.prepare_application(
+                    int(item["job_id"]), channel="EMAIL",
+                    subject=str(payload.get("subject", "Application")),
+                    body=str(payload.get("body", "Dear hiring team,")),
+                )
+                if result.get("ok"):
+                    prepared.append({
+                        "application_id": result["application_id"],
+                        "token": result["confirmation_token"],
+                    })
+            return _ok({"prepared": prepared, "count": len(prepared)})
+
+        def process_send(payload: dict[str, Any]) -> dict[str, Any]:
+            status = self.application_status()
+            pending = [
+                a for a in status.get("applications", [])
+                if a.get("status") in {"PENDING_APPROVAL", "MANUAL_ACTION_REQUIRED"}
+            ]
+            # Real sends still require a human-approved token in a local terminal.
+            return _ok({
+                "connected_to": "application_pipeline",
+                "pending_human_action": pending,
+                "sent": 0,
+                "policy": "no_automatic_send_without_human_approval",
+            })
+
+        def sync_email(payload: dict[str, Any]) -> dict[str, Any]:
+            return self._email.sync_inbox(
+                account_id=payload.get("account_id"),
+                since_iso=payload.get("since_iso") or None,
+                limit=int(payload.get("limit", 50)),
+            )
+
+        def check_events(payload: dict[str, Any]) -> dict[str, Any]:
+            events = self.interviews_list().get("events", [])
+            unconfirmed = [e for e in events if not e.get("confirmed")]
+            return _ok({
+                "connected_to": "recruitment_events",
+                "events": events,
+                "needs_review": unconfirmed,
+            })
+
+        def daily_report(payload: dict[str, Any]) -> dict[str, Any]:
+            return self.report_daily(days=int(payload.get("days", 1)))
+
+        return {
+            "DISCOVER_JOBS": discover,
+            "MATCH_JOBS": match,
+            "PREPARE_APPLICATIONS": prepare,
+            "PROCESS_SEND_QUEUE": process_send,
+            "SYNC_EMAIL": sync_email,
+            "CHECK_EVENTS": check_events,
+            "DAILY_REPORT": daily_report,
+        }
+
     def run_tasks(self, max_tasks: int = 5) -> dict[str, Any]:
-        """[L1 受控] 执行到期的持久化任务(受全局暂停开关约束,次数有上限)。"""
+        """[L1 受控] 执行到期的持久化任务(有界、按用户隔离、真实处理器)。"""
         from ...scheduling.task_queue import TaskQueue
 
-        return TaskQueue(self.ctx.sessions, user_id=self.user_id).run_due({}, max_tasks=max_tasks)
+        queue = TaskQueue(self.ctx.sessions, user_id=self.user_id)
+        queue.recover()
+        return queue.run_due(self._task_handlers(), max_tasks=max_tasks)
 
     def report_daily(self, days: int = 1) -> dict[str, Any]:
         """[L0 只读] 生成日报(Markdown+JSON),写入本地输出目录。"""
@@ -1110,6 +1234,8 @@ class McpToolkit:
 
     def statistics(self) -> dict[str, Any]:
         """[L0 只读] 汇总统计(岗位/申请/回复/事件),数字全部来自本地库。"""
+        from ...reporting.daily import DailyReport
+
         return _ok(DailyReport(self.ctx.sessions, user_id=self.user_id).build(days=30))
 
     def pause_automation(self, paused: bool = True) -> dict[str, Any]:
@@ -1127,10 +1253,15 @@ class McpToolkit:
         with self.ctx.session() as session:
             job_count = int(session.execute(select(func.count(Job.id))).scalar_one())
         state = self.application_status().get("automation", {})
+        email_status = self._email.status()
         return _ok({
             "database": "ok",
             "fts5": self.ctx.fts_available,
             "jobs_in_db": job_count,
             "automation": state,
+            "email": {
+                "accounts": len(email_status.get("accounts", [])),
+                "providers": [a.get("provider") for a in email_status.get("accounts", [])],
+            },
             "capabilities": CAPABILITY_STATUS,
         })

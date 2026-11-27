@@ -6,7 +6,9 @@ recorded, never aborting the whole run.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 import structlog
 from sqlalchemy.orm import Session, sessionmaker
@@ -17,7 +19,9 @@ from offerbomber.discovery.base import DiscoverySource, RawJob
 from offerbomber.discovery.greenhouse import GreenhouseSource
 from offerbomber.discovery.http import HttpFetcher, SourceFetchError
 from offerbomber.discovery.lever import LeverSource
+from offerbomber.discovery.official import OfficialCareersSource
 from offerbomber.storage import repositories as repo
+from offerbomber.storage.models import DiscoveryRun
 
 from .dedup import JobDeduplicator
 from .policies import HardFilter
@@ -28,8 +32,9 @@ _SOURCE_CLASSES: dict[str, type[DiscoverySource]] = {
     "greenhouse": GreenhouseSource,
     "lever": LeverSource,
     "ashby": AshbySource,
+    "official_careers": OfficialCareersSource,
 }
-_UNSUPPORTED = {"official_careers", "search_engine", "xiaohongshu_public"}
+_UNSUPPORTED = {"search_engine", "xiaohongshu_public"}
 
 
 @dataclass
@@ -66,9 +71,12 @@ class RunStats:
 
 
 class DiscoveryService:
-    def __init__(self, settings: Settings, session_factory: sessionmaker[Session]) -> None:
+    def __init__(
+        self, settings: Settings, session_factory: sessionmaker[Session], *, user_id: str = "default"
+    ) -> None:
         self.settings = settings
         self.session_factory = session_factory
+        self.user_id = user_id
         self.fetcher = HttpFetcher()
         self.hard_filter = HardFilter(
             enabled=settings.matching.exclude_hard_mismatches,
@@ -202,6 +210,14 @@ class DiscoveryService:
                     record_errors=source_errors,
                     partial=source_errors > 0,
                 )
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        session.add(DiscoveryRun(
+            user_id=self.user_id, run_type="SCHEDULED_DISCOVERY",
+            status="COMPLETED" if stats.sources_failed == 0 else "PARTIAL",
+            stats=json.dumps(stats.as_dict(), ensure_ascii=False, sort_keys=True),
+            created_at=now, updated_at=now,
+        ))
+        session.commit()
         log.info(
             "discovery_run_finished",
             fully_succeeded=stats.as_dict()["fully_succeeded"],

@@ -38,22 +38,39 @@ class DailyReport:
         since = _now() - timedelta(days=max(1, min(days, 30)))
         with self.sessions() as session:
             discovered = int(session.execute(
-                select(func.count(Job.id)).where(Job.discovered_at >= since)
+                select(func.count(Application.id)).where(
+                    Application.user_id == self.user_id, Application.created_at >= since
+                )
             ).scalar_one())
             submitted = session.execute(
-                select(func.count(Application.id)).where(Application.status.in_(["SUBMITTED", "ACKNOWLEDGED"]))
+                select(func.count(Application.id)).where(
+                    Application.user_id == self.user_id,
+                    Application.status.in_(["SUBMITTED", "ACKNOWLEDGED"]),
+                )
             ).scalar_one()
-            applications = session.execute(select(Application)).scalars().all()
+            manual_required = session.execute(
+                select(func.count(Application.id)).where(
+                    Application.user_id == self.user_id,
+                    Application.status == "MANUAL_ACTION_REQUIRED",
+                )
+            ).scalar_one()
+            applications = session.execute(
+                select(Application).where(Application.user_id == self.user_id)
+            ).scalars().all()
             by_status: dict[str, int] = {}
             for app in applications:
                 by_status[app.status] = by_status.get(app.status, 0) + 1
             replies = session.execute(
                 select(func.count(EmailMessage.id)).where(
+                    EmailMessage.user_id == self.user_id,
                     EmailMessage.direction == "inbound", EmailMessage.created_at >= since
                 )
             ).scalar_one()
             events = session.execute(
-                select(RecruitmentEvent).where(RecruitmentEvent.created_at >= since)
+                select(RecruitmentEvent).where(
+                    RecruitmentEvent.user_id == self.user_id,
+                    RecruitmentEvent.created_at >= since,
+                )
             ).scalars().all()
             upcoming = [
                 {
@@ -67,13 +84,16 @@ class DailyReport:
                 for e in events
             ]
             failures = session.execute(
-                select(func.count(Task.id)).where(Task.status == "FAILED")
+                select(func.count(Task.id)).where(
+                    Task.user_id == self.user_id, Task.status == "FAILED"
+                )
             ).scalar_one()
         stats = {
             "generated_at": _now().isoformat(),
             "window_days": days,
             "jobs_discovered": discovered,
             "applications_submitted_total": int(submitted or 0),
+            "manual_action_required": int(manual_required or 0),
             "replies_received": int(replies or 0),
             "events": upcoming,
             "applications_by_status": by_status,

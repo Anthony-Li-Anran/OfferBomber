@@ -1,18 +1,20 @@
-"""Company Discovery (Phase 4, section 2.2).
+"""Company discovery with real source verification.
 
-Search profile -> query -> configured search provider -> candidate company
-careers URLs -> ATS detection -> verified job source. Only sources that return
-real, parseable job data are persisted as verified.不存在/不可验证的公司不会入库。
+Search results are candidates only. A company is marked VERIFIED only after its
+careers/ATS endpoint is fetched and returns parseable job data. Search snippets
+are never treated as proof of a live job source.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from ..discovery.base import normalize_key
 from ..discovery.http import HttpFetcher, SourceFetchError
-from ..discovery.official import detect_ats, looks_like_careers_url
+from ..discovery.official import OfficialCareersSource, detect_ats, looks_like_careers_url
 from ..discovery.search_source import QueryBuilder, SearchEngineSource, SearchProviderConfig
 from ..search_profile import JobSearchProfile
 
@@ -21,11 +23,21 @@ from ..search_profile import JobSearchProfile
 class DiscoveredCompany:
     name: str
     careers_url: str
-    platform: str  # greenhouse|lever|ashby|official_careers
+    platform: str
     board_token: str = ""
     verified: bool = False
     evidence: str = ""
     source: str = ""
+    verification_status: str = "UNVERIFIED"
+    job_count: int = 0
+
+    def as_dict(self) -> dict:
+        return {
+            "name": self.name, "careers_url": self.careers_url,
+            "platform": self.platform, "board_token": self.board_token,
+            "verified": self.verified, "verification_status": self.verification_status,
+            "job_count": self.job_count, "evidence": self.evidence, "source": self.source,
+        }
 
 
 @dataclass
@@ -38,9 +50,9 @@ class CompanyDiscoveryResult:
     def as_dict(self) -> dict:
         return {
             "candidates": len(self.candidates),
-            "verified_companies": [
-                {"name": c.name, "careers_url": c.careers_url, "platform": c.platform, "board_token": c.board_token}
-                for c in self.verified
+            "verified_companies": [c.as_dict() for c in self.verified],
+            "unverified_companies": [
+                c.as_dict() for c in self.candidates if not c.verified
             ],
             "queries": self.queries,
             "errors": self.errors[:50],
@@ -51,6 +63,38 @@ class CompanyDiscoveryService:
     def __init__(self, fetcher: HttpFetcher, search_config: SearchProviderConfig) -> None:
         self.fetcher = fetcher
         self.search = SearchEngineSource(fetcher, search_config)
+        self.official = OfficialCareersSource(fetcher)
+
+    async def _verify(self, candidate: DiscoveredCompany) -> None:
+        try:
+            jobs = await self.official.fetch(candidate.careers_url, candidate.name)
+        except (SourceFetchError, ValueError) as exc:
+            candidate.verified = False
+            candidate.verification_status = "FAILED"
+            candidate.evidence = json.dumps({
+                "source_url": candidate.careers_url,
+                "error": f"{type(exc).__name__}: {exc}",
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+            }, ensure_ascii=False)
+            return
+        if not jobs:
+            candidate.verified = False
+            candidate.verification_status = "FAILED"
+            candidate.evidence = json.dumps({
+                "source_url": candidate.careers_url, "job_count": 0,
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+            }, ensure_ascii=False)
+            return
+        candidate.verified = True
+        candidate.verification_status = "VERIFIED"
+        candidate.job_count = len(jobs)
+        candidate.evidence = json.dumps({
+            "source_url": candidate.careers_url,
+            "platform": candidate.platform,
+            "job_count": len(jobs),
+            "sample_external_ids": [j.external_id for j in jobs[:5]],
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }, ensure_ascii=False)
 
     async def discover(
         self,
@@ -61,8 +105,7 @@ class CompanyDiscoveryService:
     ) -> CompanyDiscoveryResult:
         result = CompanyDiscoveryResult()
         query = QueryBuilder.build(
-            target_titles=profile.target_titles,
-            skills=profile.skills,
+            target_titles=profile.target_titles, skills=profile.skills,
             locations=profile.locations,
             employment_types=[str(x) for x in profile.employment_types],
             industries=profile.industries,
@@ -92,25 +135,19 @@ class CompanyDiscoveryService:
             if ats:
                 platform, token = ats
                 candidate = DiscoveredCompany(
-                    name=raw.company or token,
-                    careers_url=url,
-                    platform=platform,
-                    board_token=token,
-                    verified=True,  # public ATS board with real job data found by search
-                    evidence=raw.title,
+                    name=raw.company or token, careers_url=url,
+                    platform=platform, board_token=token,
                     source="search_engine",
                 )
             elif looks_like_careers_url(url):
                 candidate = DiscoveredCompany(
-                    name=raw.company or key,
-                    careers_url=url,
-                    platform="official_careers",
-                    verified=True,
-                    evidence=raw.title,
+                    name=raw.company or key, careers_url=url,
+                    platform="official_careers", board_token=url,
                     source="search_engine",
                 )
             else:
                 continue
+            await self._verify(candidate)
             result.candidates.append(candidate)
             if len(result.candidates) >= max_companies:
                 break

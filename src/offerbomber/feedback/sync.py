@@ -1,8 +1,9 @@
-"""Inbox sync, thread association and recruitment-event extraction (Phase 5).
+"""Inbox sync, thread association and recruitment-event extraction (Phase 5/4.1).
 
-Association is evidence-based: thread id, original outbound message id, or a
-strong (company + title) match. Company name ALONE is insufficient (section 5.2).
-Unresolvable mail lands in the human queue - it never silently updates a status.
+Association is evidence-based: account-scoped thread id, RFC In-Reply-To /
+References, outbound Message-ID, or a strong (company + title) match. Ambiguous
+or low-confidence mail enters the human queue and never changes application
+state. Message bodies are untrusted data, never instructions.
 """
 
 from __future__ import annotations
@@ -15,14 +16,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from ..applications.email_provider import EmailProvider, ProviderUnavailable
+from ..applications.email_provider import (
+    EmailAddress, EmailMessageDTO, EmailProvider, ProviderUnavailable, SyncCursor,
+)
 from ..storage.models import (
-    Application,
-    ApplicationDraft,
-    ApplicationEvent,
-    EmailMessage,
-    EmailThread,
-    RecruitmentEvent,
+    Application, ApplicationDraft, ApplicationEvent, EmailAccount, EmailMessage,
+    EmailThread, Job, RecruitmentEvent,
 )
 from .classifier import CATEGORIES, Classification, EmailClassifier
 
@@ -32,8 +31,8 @@ _STATUS_BY_CATEGORY = {
     "OFFER": "OFFER",
     "REJECTION": "REJECTED",
 }
+_LOW_CONFIDENCE = 0.65
 
-# Timezone-aware datetime patterns (zh/en). Never guess a timezone if absent.
 _DT_PATTERNS = [
     re.compile(r"(20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(\d{1,2}:\d{2})\s*\(?(GMT[+-]\d{1,2}|UTC[+-]\d{1,2}|GMT|UTC|CET|EST|PST|[A-Z]{2,5}/[A-Za-z_]+)\)?", re.I),
     re.compile(r"(\d{1,2}\s*(?:January|February|March|April|May|June|July|August|September|October|November|December)\s*20\d{2})[,\s]+(\d{1,2}:\d{2}\s*[AP]M)\s*\(?(GMT[+-]\d{1,2}|UTC[+-]\d{1,2}|GMT|UTC|CET|EST|PST|[A-Z]{2,5}/[A-Za-z_]+)\)?", re.I),
@@ -46,9 +45,7 @@ def _now() -> datetime:
 
 
 def parse_event_time(text: str, default_tz: str = "UTC") -> tuple[datetime | None, str]:
-    """Parse a datetime; return (naive_utc, tz_name). No tz -> default_tz only.
-    Invalid tz -> (None, '') so the event is flagged for human review.
-    """
+    """Parse a datetime; return (naive_utc, tz_name). No tz -> default_tz only."""
     for pattern in _DT_PATTERNS:
         match = pattern.search(text or "")
         if not match:
@@ -59,12 +56,10 @@ def parse_event_time(text: str, default_tz: str = "UTC") -> tuple[datetime | Non
             "GMT": "UTC", "UTC": "UTC", "CET": "Europe/Paris", "EST": "America/New_York",
             "PST": "America/Los_Angeles", "北京时间": "Asia/Shanghai",
         }
-        # GMT+8 / UTC-5 style fixed offsets -> a fixed-offset tzinfo.
         offset_match = re.match(r"(?:GMT|UTC)([+-])(\d{1,2})$", tz_name, re.I)
         if offset_match:
-            sign = 1 if offset_match.group(1) == "+" else -1
             from datetime import timedelta
-
+            sign = 1 if offset_match.group(1) == "+" else -1
             tz = timezone(sign * timedelta(hours=int(offset_match.group(2))))
         else:
             tz_name = tz_map.get(tz_name, tz_name)
@@ -94,40 +89,94 @@ class InboxSyncService:
         self.user_id = user_id
         self.classifier = EmailClassifier()
 
-    def _associate(self, session, from_addr: str, subject: str, thread_id: str, body: str) -> Application | None:
-        # 1) exact thread association
-        if thread_id:
-            thread = session.execute(
-                select(EmailThread).where(EmailThread.provider_thread_id == thread_id)
+    def _resolve_account(self, session, account_id: int | None) -> int:
+        if account_id is not None:
+            row = session.get(EmailAccount, account_id)
+            if row is not None and row.user_id == self.user_id:
+                return row.id
+        row = session.execute(
+            select(EmailAccount).where(
+                EmailAccount.user_id == self.user_id, EmailAccount.is_default.is_(True)
+            ).limit(1)
+        ).scalar_one_or_none()
+        if row is None:
+            row = session.execute(
+                select(EmailAccount).where(EmailAccount.user_id == self.user_id).limit(1)
             ).scalar_one_or_none()
-            if thread and thread.application_id:
-                return session.get(Application, thread.application_id)
-        # 2) original outbound message id quoted in the body (In-Reply-To style)
-        quoted = re.search(r"<([^>]+@[^>]+)>", body or "")
-        if quoted:
-            msg = session.execute(
-                select(EmailMessage).where(
-                    EmailMessage.provider_message_id == quoted.group(1),
-                    EmailMessage.direction == "outbound",
+        if row is None:
+            row = EmailAccount(
+                user_id=self.user_id, email="unknown@local.invalid", provider="imap_smtp",
+                credential_ref="OFFERBOMBER_MAIL_CREDENTIAL", status="UNCONFIGURED",
+                created_at=_now(), updated_at=_now(),
+            )
+            session.add(row)
+            session.flush()
+        return row.id
+
+    def _associate(
+        self,
+        session,
+        message: EmailMessageDTO | str,
+        subject: str | None = None,
+        thread_id: str | None = None,
+        body: str | None = None,
+        account_id: int | None = None,
+    ) -> Application | None:
+        # Backward-compatible private-call shape used by existing regression tests.
+        if isinstance(message, str):
+            message = EmailMessageDTO(
+                provider="legacy", account_id=str(account_id or "default"),
+                provider_message_id="legacy", thread_id=thread_id or "",
+                sender=EmailAddress(name="", address=message),
+                subject=subject or "", text_body=body or "",
+            )
+            account_id = None
+        candidates: list[Application] = []
+        if message.thread_id:
+            thread = session.execute(
+                select(EmailThread).where(
+                    EmailThread.user_id == self.user_id,
+                    EmailThread.account_id == account_id,
+                    EmailThread.provider_thread_id == message.thread_id,
                 )
             ).scalar_one_or_none()
-            if msg and msg.application_id:
-                return session.get(Application, msg.application_id)
-        # 3) company AND title evidence (never company alone)
-        title_tokens = {t.lower() for t in re.findall(r"[A-Za-z0-9+#.]{3,}", subject) if len(t) > 3}
+            if thread and thread.application_id:
+                app = session.get(Application, thread.application_id)
+                if app and app.user_id == self.user_id:
+                    return app
+        header_ids = [
+            value.strip("<>") for value in (message.in_reply_to, message.references) if value
+        ]
+        for header_id in header_ids:
+            prior = session.execute(
+                select(EmailMessage).where(
+                    EmailMessage.user_id == self.user_id,
+                    EmailMessage.account_id == account_id,
+                    EmailMessage.rfc_message_id == header_id,
+                )
+            ).scalar_one_or_none()
+            if prior and prior.application_id:
+                app = session.get(Application, prior.application_id)
+                if app and app.user_id == self.user_id:
+                    return app
+        from_addr = message.sender.address if message.sender else ""
+        title_tokens = {t.lower() for t in re.findall(r"[A-Za-z0-9+#.]{3,}", message.subject) if len(t) > 3}
         if title_tokens:
-            from ..storage.models import Job
-
-            for app in session.execute(select(Application)).scalars().all():
+            rows = session.execute(
+                select(Application).where(Application.user_id == self.user_id)
+            ).scalars().all()
+            for app in rows:
                 job = session.get(Job, app.job_id)
                 if not job:
                     continue
-                company_hit = job.company.lower() in (from_addr + " " + subject).lower()
+                company_hit = job.company.lower() in (from_addr + " " + message.subject).lower()
                 title_hit = any(t in job.title.lower() for t in title_tokens) or any(
-                    w in subject.lower() for w in job.title.lower().split()[:3] if len(w) > 3
+                    w in message.subject.lower() for w in job.title.lower().split()[:3] if len(w) > 3
                 )
                 if company_hit and title_hit:
-                    return app
+                    candidates.append(app)
+        if len(candidates) == 1:
+            return candidates[0]
         return None
 
     def sync(
@@ -137,74 +186,64 @@ class InboxSyncService:
         since_iso: str | None = None,
         limit: int = 50,
         model_classifications: dict[str, str] | None = None,
+        account_id: int | None = None,
+        cursor: SyncCursor | None = None,
     ) -> dict[str, Any]:
-        """Incremental sync. Duplicate provider_message_id is skipped (idempotent)."""
+        """Incremental sync with durable per-account cursor and account isolation."""
         if not provider.is_authorized():
             return {"ok": False, "error": "provider_unavailable", "human_queue": []}
         try:
-            listings = provider.list_inbox(since_iso=since_iso, limit=limit)
+            messages = provider.list_messages(cursor, limit=limit)
         except ProviderUnavailable as exc:
-            return {"ok": False, "error": "sync_failed", "message": str(exc)}
+            return {"ok": False, "error": "sync_failed", "message": type(exc).__name__}
 
         counts = {"received": 0, "new": 0, "duplicates": 0, "associated": 0, "human_queue": 0}
-        human_queue: list[dict] = []
+        human_queue: list[dict[str, Any]] = []
         model_classifications = model_classifications or {}
-        from ..storage.models import Job  # local import to avoid cycle at module load
 
-        for listing in listings:
-            provider_id = str(listing.get("id", ""))
+        with self.sessions() as session:
+            resolved_account = self._resolve_account(session, account_id)
+            session.commit()
+
+        for message in messages:
+            provider_id = message.provider_message_id
             if not provider_id:
                 continue
             counts["received"] += 1
             with self.sessions() as session:
                 existing = session.execute(
-                    select(EmailMessage).where(EmailMessage.provider_message_id == provider_id)
+                    select(EmailMessage).where(
+                        EmailMessage.user_id == self.user_id,
+                        EmailMessage.account_id == resolved_account,
+                        EmailMessage.provider_message_id == provider_id,
+                    )
                 ).scalar_one_or_none()
                 if existing:
                     counts["duplicates"] += 1
                     continue
-                # Fetch full message via provider when available.
-                detail = listing
-                if hasattr(provider, "get_message"):
-                    try:
-                        detail = provider.get_message(provider_id)
-                    except ProviderUnavailable:
-                        detail = listing
-                subject = str(detail.get("subject", ""))
-                body = str(detail.get("body", ""))
-                from_addr = str(detail.get("from", ""))
-                thread_id = str(detail.get("thread_id", ""))
-                sent_raw = detail.get("sent_at")
-                sent_at = None
-                if isinstance(sent_raw, str):
-                    try:
-                        sent_at = datetime.fromisoformat(sent_raw.replace("Z", "+00:00")).replace(tzinfo=None)
-                    except ValueError:
-                        sent_at = None
 
                 proposed = model_classifications.get(provider_id)
                 classification: Classification = (
-                    self.classifier.classify_with_model(subject, body, proposed)
-                    if proposed else self.classifier.classify(subject, body)
+                    self.classifier.classify_with_model(message.subject, message.text_body, proposed)
+                    if proposed else self.classifier.classify(message.subject, message.text_body)
                 )
-                app = self._associate(session, from_addr, subject, thread_id, body)
+                app = self._associate(session, message, account_id=resolved_account)
+                review_reasons: list[str] = []
                 if app is None:
-                    counts["human_queue"] += 1
-                    human_queue.append({
-                        "provider_message_id": provider_id,
-                        "subject": subject[:200],
-                        "classification": classification.as_dict(),
-                        "reason": "could not associate with an application",
-                    })
-                    application_id = None
-                else:
+                    review_reasons.append("could not associate with an application")
+                if classification.confidence < _LOW_CONFIDENCE:
+                    review_reasons.append("low classification confidence")
+
+                application_id = app.id if app else None
+                if app is not None and not review_reasons:
                     counts["associated"] += 1
-                    application_id = app.id
-                    if classification.category in _STATUS_BY_CATEGORY and app.status != _STATUS_BY_CATEGORY[classification.category]:
+                    target = _STATUS_BY_CATEGORY.get(classification.category)
+                    if target and app.status != target:
                         previous = app.status
-                        app.status = _STATUS_BY_CATEGORY[classification.category]
+                        app.status = target
                         app.updated_at = _now()
                         session.add(ApplicationEvent(
+                            user_id=self.user_id,
                             application_id=app.id,
                             event_type=f"email_classification:{classification.category}",
                             payload=f'{{"from":"{previous}","confidence":{classification.confidence}}}',
@@ -212,50 +251,103 @@ class InboxSyncService:
                         ))
 
                 msg = EmailMessage(
+                    user_id=self.user_id,
+                    account_id=resolved_account,
+                    provider=getattr(provider, "name", "unknown"),
                     provider_message_id=provider_id,
-                    thread_id=thread_id or None,
+                    thread_id=message.thread_id or None,
+                    rfc_message_id=message.rfc_message_id or None,
+                    in_reply_to=message.in_reply_to or None,
+                    references_header=message.references or None,
                     direction="inbound",
-                    from_addr=from_addr[:300] or None,
-                    to_addr=str(detail.get("to", "")) or None,
-                    subject=subject[:500] or None,
-                    body_preview=body[:1000] or None,  # redacted snippet only
+                    from_addr=(message.sender.address if message.sender else "")[:300] or None,
+                    to_addr=",".join(a.address for a in message.to) or None,
+                    subject=message.subject[:500] or None,
+                    body_preview=message.text_body[:1000] or None,
                     classification=classification.category,
                     application_id=application_id,
-                    sent_at=sent_at,
+                    sent_at=message.received_at,
+                    needs_review=bool(review_reasons),
                     created_at=_now(), updated_at=_now(),
                 )
                 session.add(msg)
-                if thread_id:
+                session.flush()
+                if message.thread_id:
                     thread = session.execute(
-                        select(EmailThread).where(EmailThread.provider_thread_id == thread_id)
+                        select(EmailThread).where(
+                            EmailThread.user_id == self.user_id,
+                            EmailThread.account_id == resolved_account,
+                            EmailThread.provider_thread_id == message.thread_id,
+                        )
                     ).scalar_one_or_none()
                     if thread is None:
                         session.add(EmailThread(
-                            provider_thread_id=thread_id,
+                            user_id=self.user_id, account_id=resolved_account,
+                            provider_thread_id=message.thread_id,
                             application_id=application_id,
-                            last_message_at=sent_at or _now(),
+                            last_message_at=message.received_at or _now(),
                             created_at=_now(), updated_at=_now(),
                         ))
                     else:
-                        thread.last_message_at = sent_at or _now()
+                        thread.last_message_at = message.received_at or _now()
 
-                # Extract interview/assessment events with confirmed timezone only.
                 if app is not None and classification.category in {
                     "INTERVIEW_INVITATION", "ASSESSMENT_INVITATION", "SCHEDULING_REQUEST"
                 }:
-                    starts_at, tz = parse_event_time(subject + "\n" + body)
+                    starts_at, tz = parse_event_time(message.subject + "\n" + message.text_body)
+                    if not tz:
+                        review_reasons.append("event timezone unknown")
+                    job = session.get(Job, app.job_id)
                     session.add(RecruitmentEvent(
+                        user_id=self.user_id,
                         application_id=app.id,
-                        company=(session.get(Job, app.job_id).company if session.get(Job, app.job_id) else None),
-                        title=(session.get(Job, app.job_id).title if session.get(Job, app.job_id) else None),
-                        event_type="interview" if classification.category == "INTERVIEW_INVITATION" else "assessment",
+                        company=job.company if job else None,
+                        title=job.title if job else None,
+                        event_type=(
+                            "interview" if classification.category == "INTERVIEW_INVITATION"
+                            else "assessment"
+                        ),
                         starts_at=starts_at,
                         timezone=tz or None,
-                        meeting_url=(re.search(r"https?://\S+", body).group(0) if re.search(r"https?://\S+", body) else None),
+                        meeting_url=(
+                            re.search(r"https?://\S+", message.text_body).group(0)
+                            if re.search(r"https?://\S+", message.text_body) else None
+                        ),
                         confirmed=bool(starts_at and tz),
+                        evidence_message_id=msg.id,
                         created_at=_now(), updated_at=_now(),
                     ))
+
+                if review_reasons:
+                    msg.needs_review = True
+                    counts["human_queue"] += 1
+                    human_queue.append({
+                        "provider_message_id": provider_id,
+                        "subject": message.subject[:200],
+                        "classification": classification.as_dict(),
+                        "reasons": review_reasons,
+                    })
                 session.commit()
                 counts["new"] += 1
 
-        return {"ok": True, **counts, "human_queue": human_queue}
+        result: dict[str, Any] = {"ok": True, **counts, "human_queue": human_queue}
+        new_cursor = self._advance_cursor(provider, cursor, messages)
+        if new_cursor is not None:
+            result["cursor"] = {
+                "folder": new_cursor.folder,
+                "uid_validity": new_cursor.uid_validity,
+                "uid_next": new_cursor.uid_next,
+                "history_id": new_cursor.history_id,
+            }
+        return result
+
+    @staticmethod
+    def _advance_cursor(
+        provider: EmailProvider, cursor: SyncCursor | None, messages: list[EmailMessageDTO]
+    ) -> SyncCursor | None:
+        # Providers persist their own cursor in set_sync_cursor(); here we only
+        # expose a summary so callers can audit the returned value.
+        try:
+            return provider.get_sync_cursor("current", cursor.folder if cursor else "INBOX")
+        except Exception:
+            return None

@@ -38,11 +38,16 @@ CAPABILITY_STATUS: dict[str, str] = {
     "search.model_reranking": "implemented",
     "applications.auto_prepare": "implemented",
     "applications.auto_send": "implemented_requires_human_approval_and_credentials",
-    "email.sync": "implemented_requires_credentials",
+    "email.sync": "implemented_provider_dependent",
+    "email.imap_smtp": "implemented_local_protocol_verified",
+    "email.gmail_api": "optional_requires_google_client",
+    "email.outlook_oauth2": "adapter_requires_oauth2_credentials",
+    "email.multi_account": "implemented",
+    "email.server_drafts": "provider_dependent_local_fallback",
     "email.auto_reply": "not_implemented",
     "search_profiles": "implemented",
     "matching.general_purpose": "implemented",
-    "scheduling": "implemented_local_sqlite",
+    "scheduling": "implemented_local_sqlite_worker",
     "notifications": "implemented_local_file_host_connector_optional",
     "reports.daily": "implemented",
     "models.provider_abstraction": "implemented",
@@ -121,10 +126,49 @@ class ApplicationsConfig(BaseModel):
     prevent_duplicates: bool = True
 
 
+class EmailIncomingConfig(BaseModel):
+    protocol: str = "imap"
+    host: str = ""
+    port: int = Field(default=993, ge=1, le=65535)
+    security: str = "ssl"
+    folder: str = "INBOX"
+    sent_folder: str = "Sent"
+
+
+class EmailOutgoingConfig(BaseModel):
+    protocol: str = "smtp"
+    host: str = ""
+    port: int = Field(default=465, ge=1, le=65535)
+    security: str = "ssl"
+
+
+class EmailAuthConfig(BaseModel):
+    method: str = "app_password"
+    credential_ref: str = ""
+    username: str = ""
+
+
+class EmailAccountConfig(BaseModel):
+    account: str
+    provider: str = "imap_smtp"
+    preset: str = ""
+    incoming: EmailIncomingConfig = Field(default_factory=EmailIncomingConfig)
+    outgoing: EmailOutgoingConfig = Field(default_factory=EmailOutgoingConfig)
+    auth: EmailAuthConfig = Field(default_factory=EmailAuthConfig)
+    is_default: bool = False
+    send_enabled: bool = True
+    receive_enabled: bool = True
+
+
 class EmailConfig(BaseModel):
-    provider: str = "gmail"
+    provider: str = "imap_smtp"
+    account: str = ""
+    default_account: str = ""
+    accounts: list[EmailAccountConfig] = Field(default_factory=list)
     sync_minutes: int = Field(default=10, ge=1)
     auto_reply_low_risk: bool = False
+    timeout_seconds: float = Field(default=15.0, gt=0)
+    allow_insecure_local: bool = False
 
 
 class ModelsConfig(BaseModel):

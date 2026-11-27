@@ -28,13 +28,55 @@ jobs:
       - name: Check imports (compileall)
         run: python -m compileall -q src
 
+      - name: Check tracked files for obvious secrets
+        run: |
+          python - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          patterns = [
+              re.compile(r"sk-[A-Za-z0-9_-]{32,}"),
+              re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}"),
+              re.compile(r"AKIA[0-9A-Z]{16}"),
+              re.compile(r"xox[baprs]-[A-Za-z0-9-]{20,}"),
+              re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+          ]
+          tracked = subprocess.run(
+              ["git", "ls-files"], check=True, capture_output=True, text=True
+          ).stdout.splitlines()
+          leaked = []
+          for name in tracked:
+              if name == ".env" or name.endswith("/.env"):
+                  leaked.append(f"{name}: tracked .env file")
+                  continue
+              path = Path(name)
+              if not path.is_file():
+                  continue
+              try:
+                  text = path.read_text(encoding="utf-8")
+              except (UnicodeDecodeError, OSError):
+                  continue
+              for pattern in patterns:
+                  if pattern.search(text):
+                      leaked.append(f"{name}: {pattern.pattern}")
+          if leaked:
+              raise SystemExit("possible credential leak:\n" + "\n".join(leaked))
+          print("secret scan OK")
+          PY
+
       - name: Validate database migrations from scratch
         env:
           OFFERBOMBER_DB_URL: sqlite:///${{ github.workspace }}/.ci-migrations.db
         run: |
           python -m alembic upgrade head
-          python -c "import sqlite3; c=sqlite3.connect('.ci-migrations.db'); t={r[0] for r in c.execute(\"select name from sqlite_master where type='table'\")}; required={'mcp_confirmations','resume_versions','search_profiles','email_accounts','application_drafts','automation_states','discovery_runs'}; assert required <= t, required - t; print('migration schema OK')"
+          python -c "import sqlite3; c=sqlite3.connect('.ci-migrations.db'); t={r[0] for r in c.execute(\"select name from sqlite_master where type='table'\")}; required={'mcp_confirmations','resume_versions','search_profiles','email_accounts','email_sync_cursors','email_send_records','automation_grants','application_drafts','automation_states','discovery_runs'}; assert required <= t, required - t; print('migration schema OK')"
           python -m alembic downgrade base
+
+      - name: Run universal mail protocol tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src
+        run: python -m pytest -q tests/test_phase41_email.py tests/test_phase41_protocol.py
 
       - name: Run test suite
         env:

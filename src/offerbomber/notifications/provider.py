@@ -81,7 +81,7 @@ class NotificationService:
         self.sessions = sessions
         self.providers = providers  # first local, then optional host connector
 
-    def notify(self, message: NotificationMessage) -> dict:
+    def notify(self, message: NotificationMessage, *, user_id: str = "default") -> dict:
         results = []
         for provider in self.providers:
             try:
@@ -91,6 +91,7 @@ class NotificationService:
         delivered = any(r.get("ok") for r in results)
         with self.sessions() as session:
             session.add(Notification(
+                user_id=user_id,
                 channel=",".join(p.name for p in self.providers),
                 recipients=message.recipients or None,
                 subject=message.subject[:300],

@@ -63,11 +63,26 @@ applications:
   prevent_duplicates: true
 
 email:
-  # Provider is selectable. Gmail OAuth reads OFFERBOMBER_GMAIL_CREDENTIALS
-  # (a path to a local credential file, never stored in the repo/DB).
-  provider: gmail
+  # Provider-agnostic default. QQ/163/126/Outlook/139/189 and enterprise mail
+  # all use the same IMAP/SMTP provider. Use `offerbomber email setup` to add
+  # accounts and store authorization codes in the OS keyring; never put
+  # passwords, authorization codes or tokens in this file.
+  provider: imap_smtp
+  default_account: ""
+  accounts: []                 # populated by: offerbomber email add/setup
   sync_minutes: 10
+  timeout_seconds: 15
   auto_reply_low_risk: false
+  allow_insecure_local: false  # only for an explicitly local loopback test server
+  # Example structure (credential_ref is a keyring key or env var name):
+  # accounts:
+  #   - account: user@example.com
+  #     provider: imap_smtp
+  #     preset: custom
+  #     incoming: {protocol: imap, host: imap.example.com, port: 993, security: ssl}
+  #     outgoing: {protocol: smtp, host: smtp.example.com, port: 465, security: ssl}
+  #     auth: {method: app_password, credential_ref: OFFERBOMBER_MAIL_CREDENTIAL}
+  #     is_default: true
 
 models:
   # mock | workbuddy | deepseek_harness | openai_compatible | auto

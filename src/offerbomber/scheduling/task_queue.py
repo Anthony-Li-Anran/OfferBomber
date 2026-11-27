@@ -1,10 +1,8 @@
-"""SQLite-backed persistent task queue (Phase 6, section 6).
+"""SQLite-backed, user-scoped persistent task queue with real execution.
 
-Recovery: PENDING/RUNNING tasks left by a dead process are reclaimed on startup.
-Idempotency: task_id and idempotency_key are UNIQUE; enqueue is a no-op on
-conflict. Concurrency: claiming uses a conditional UPDATE (status PENDING ->
-RUNNING) so two workers cannot run the same task. One-click pause is global via
-AutomationState. When the machine is off, nothing runs - callers are told so.
+Recurring tasks persist their own next occurrence. Claiming is atomic and
+user-scoped; crashed RUNNING tasks are reclaimed on startup. Execution is always
+bounded by max_tasks, and handlers come from the MCP toolkit (never empty).
 """
 
 from __future__ import annotations
@@ -15,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from ..storage.models import AutomationState, Task
@@ -41,28 +40,44 @@ class TaskQueue:
         *,
         scheduled_at: datetime | None = None,
         idempotency_key: str | None = None,
+        interval_minutes: int = 0,
+        schedule_key: str | None = None,
     ) -> dict[str, Any]:
         if task_type not in TASK_TYPES:
             return {"ok": False, "error": "unknown_task_type"}
         task_id = f"{task_type}:{secrets.token_hex(8)}"
-        key = idempotency_key or f"{self.user_id}:{task_type}:{json.dumps(payload or {}, sort_keys=True, ensure_ascii=False)}"
+        run_at = scheduled_at or _now()
+        key = idempotency_key or (
+            f"{self.user_id}:{schedule_key}:{run_at.isoformat()}" if schedule_key
+            else f"{self.user_id}:{task_type}:{json.dumps(payload or {}, sort_keys=True, ensure_ascii=False)}"
+        )
         with self.sessions() as session:
             existing = session.execute(
-                select(Task).where(Task.idempotency_key == key)
+                select(Task).where(
+                    Task.user_id == self.user_id, Task.idempotency_key == key
+                )
             ).scalar_one_or_none()
             if existing:
                 return {"ok": True, "task_id": existing.task_id, "created": False}
             session.add(Task(
-                task_id=task_id,
-                task_type=task_type,
+                user_id=self.user_id, task_id=task_id, task_type=task_type,
                 payload=json.dumps(payload or {}, ensure_ascii=False, sort_keys=True),
-                status="PENDING",
-                scheduled_at=(scheduled_at or _now()),
-                idempotency_key=key,
-                created_at_task=_now(),
-                created_at=_now(), updated_at=_now(),
+                status="PENDING", scheduled_at=run_at, idempotency_key=key,
+                schedule_key=schedule_key, interval_minutes=interval_minutes or None,
+                created_at_task=_now(), created_at=_now(), updated_at=_now(),
             ))
-            session.commit()
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                existing = session.execute(
+                    select(Task).where(
+                        Task.user_id == self.user_id, Task.idempotency_key == key
+                    )
+                ).scalar_one_or_none()
+                if existing:
+                    return {"ok": True, "task_id": existing.task_id, "created": False}
+                raise
         return {"ok": True, "task_id": task_id, "created": True}
 
     def recover(self) -> dict[str, Any]:
@@ -71,6 +86,7 @@ class TaskQueue:
         with self.sessions() as session:
             orphaned = session.execute(
                 select(Task).where(
+                    Task.user_id == self.user_id,
                     Task.status == "RUNNING",
                     Task.started_at < stale,
                 )
@@ -95,11 +111,12 @@ class TaskQueue:
             return True if state is None else bool(state.paused)
 
     def claim(self, task_type: str | None = None) -> Task | None:
-        """Atomically mark one due PENDING task as RUNNING. None when paused."""
+        """Atomically claim one due task for the current user only."""
         if self.is_paused():
             return None
         with self.sessions() as session:
             stmt = select(Task).where(
+                Task.user_id == self.user_id,
                 Task.status == "PENDING",
                 Task.scheduled_at <= _now(),
             )
@@ -110,18 +127,25 @@ class TaskQueue:
                 return None
             result = session.execute(
                 update(Task)
-                .where(Task.id == task.id, Task.status == "PENDING")
+                .where(
+                    Task.id == task.id,
+                    Task.user_id == self.user_id,
+                    Task.status == "PENDING",
+                )
                 .values(status="RUNNING", started_at=_now(), updated_at=_now())
             )
             session.commit()
             if result.rowcount != 1:
-                return None  # another worker claimed it first
+                return None
+            task.status = "RUNNING"
             return task
 
     def complete(self, task_id: str, *, error: str | None = None) -> dict[str, Any]:
         with self.sessions() as session:
             task = session.execute(
-                select(Task).where(Task.task_id == task_id)
+                select(Task).where(
+                    Task.user_id == self.user_id, Task.task_id == task_id
+                )
             ).scalar_one_or_none()
             if task is None:
                 return {"ok": False, "error": "task_not_found"}
@@ -133,8 +157,24 @@ class TaskQueue:
                     task.status = "PENDING"
                     task.scheduled_at = _now() + timedelta(minutes=2 ** task.retry_count)
                     task.retry_count += 1
+            interval = task.interval_minutes
+            schedule_key = task.schedule_key
+            payload = task.payload or "{}"
+            task_type = task.task_type
             task.updated_at = _now()
             session.commit()
+            if not error and interval and schedule_key:
+                next_run = _now() + timedelta(minutes=max(1, interval))
+                session.add(Task(
+                    user_id=self.user_id,
+                    task_id=f"{task_type}:{secrets.token_hex(8)}",
+                    task_type=task_type, payload=payload, status="PENDING",
+                    scheduled_at=next_run,
+                    idempotency_key=f"{self.user_id}:{schedule_key}:{next_run.isoformat()}",
+                    schedule_key=schedule_key, interval_minutes=interval,
+                    created_at_task=_now(), created_at=_now(), updated_at=_now(),
+                ))
+                session.commit()
         return {"ok": True, "task_id": task_id, "status": task.status}
 
     def run_due(
@@ -145,20 +185,23 @@ class TaskQueue:
     ) -> dict[str, Any]:
         """Run at most max_tasks due tasks. Never loops without bound (C5)."""
         executed = 0
-        results: list[dict] = []
+        results: list[dict[str, Any]] = []
         for _ in range(max(0, min(max_tasks, 50))):
             task = self.claim()
             if task is None:
                 break
             handler = handlers.get(task.task_type)
             if handler is None:
-                self.complete(task.task_id, error=f"no handler for {task.task_type}")
+                error = f"no handler for {task.task_type}"
+                self.complete(task.task_id, error=error)
+                results.append({"task_id": task.task_id, "type": task.task_type, "result": {"ok": False, "error": error}})
                 executed += 1
                 continue
             try:
                 payload = json.loads(task.payload or "{}")
                 result = handler(payload)
-                self.complete(task.task_id, error=result.get("error") if isinstance(result, dict) and not result.get("ok", True) else None)
+                ok = bool(result.get("ok", True)) if isinstance(result, dict) else False
+                self.complete(task.task_id, error=None if ok else f"handler returned ok=false: {result}")
             except Exception as exc:
                 result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                 self.complete(task.task_id, error=result["error"])
@@ -169,7 +212,8 @@ class TaskQueue:
     def list_tasks(self, *, limit: int = 50) -> dict[str, Any]:
         with self.sessions() as session:
             rows = session.execute(
-                select(Task).order_by(Task.id.desc()).limit(max(1, min(limit, 200)))
+                select(Task).where(Task.user_id == self.user_id)
+                .order_by(Task.id.desc()).limit(max(1, min(limit, 200)))
             ).scalars().all()
             return {
                 "ok": True,
@@ -178,6 +222,7 @@ class TaskQueue:
                         "task_id": t.task_id, "type": t.task_type, "status": t.status,
                         "scheduled_at": t.scheduled_at.isoformat() if t.scheduled_at else None,
                         "retry_count": t.retry_count, "last_error": t.last_error,
+                        "schedule_key": t.schedule_key, "interval_minutes": t.interval_minutes,
                     }
                     for t in rows
                 ],

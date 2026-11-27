@@ -221,6 +221,10 @@ class Company(Base, TimestampMixin):
     domain: Mapped[str | None] = mapped_column(String(200))
     homepage: Mapped[str | None] = mapped_column(Text)
     is_seed: Mapped[bool] = mapped_column(Boolean, default=False)
+    verification_status: Mapped[str] = mapped_column(String(30), default="UNVERIFIED", nullable=False, index=True)
+    verification_evidence: Mapped[str | None] = mapped_column(Text)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTimeUTC)
+    failure_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_scanned_at: Mapped[datetime | None] = mapped_column(DateTimeUTC)
 
     sources: Mapped[list[JobSource]] = relationship(back_populates="company")
@@ -308,19 +312,29 @@ class JobMatch(Base, TimestampMixin):
 
 class Application(Base, TimestampMixin):
     __tablename__ = "applications"
-    __table_args__ = (UniqueConstraint("job_id", name="uq_application_job"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "job_id", name="uq_application_user_job"),
+        UniqueConstraint("user_id", "idempotency_key", name="uq_application_user_idem"),
+        Index("ix_applications_user", "user_id"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"))
+    account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("email_accounts.id", ondelete="SET NULL"), index=True
+    )
     status: Mapped[str] = mapped_column(String(40), index=True, default="DISCOVERED")
     resume_version_id: Mapped[int | None] = mapped_column(ForeignKey("resume_versions.id"))
     channel: Mapped[str | None] = mapped_column(String(40))
     recipient: Mapped[str | None] = mapped_column(String(200))
-    idempotency_key: Mapped[str | None] = mapped_column(String(200), unique=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(200))
 
 
 class ApplicationEvent(Base, TimestampMixin):
     __tablename__ = "application_events"
+    __table_args__ = (Index("ix_app_events_user", "user_id"),)
     id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
     application_id: Mapped[int] = mapped_column(
         ForeignKey("applications.id", ondelete="CASCADE"), index=True
     )
@@ -330,10 +344,21 @@ class ApplicationEvent(Base, TimestampMixin):
 
 class EmailMessage(Base, TimestampMixin):
     __tablename__ = "email_messages"
-    __table_args__ = (UniqueConstraint("provider_message_id", name="uq_email_provider_id"),)
+    __table_args__ = (
+        UniqueConstraint("account_id", "provider_message_id", name="uq_email_account_provider_id"),
+        Index("ix_email_user_app", "user_id", "application_id"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("email_accounts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    provider: Mapped[str] = mapped_column(String(50), default="imap_smtp", nullable=False)
     provider_message_id: Mapped[str] = mapped_column(String(300))
     thread_id: Mapped[str | None] = mapped_column(String(300), index=True)
+    rfc_message_id: Mapped[str | None] = mapped_column(String(300), index=True)
+    in_reply_to: Mapped[str | None] = mapped_column(String(300))
+    references_header: Mapped[str | None] = mapped_column(Text)
     direction: Mapped[str] = mapped_column(String(20))  # inbound | outbound
     from_addr: Mapped[str | None] = mapped_column(String(300))
     to_addr: Mapped[str | None] = mapped_column(Text)
@@ -342,19 +367,30 @@ class EmailMessage(Base, TimestampMixin):
     classification: Mapped[str | None] = mapped_column(String(60), index=True)
     application_id: Mapped[int | None] = mapped_column(ForeignKey("applications.id"))
     sent_at: Mapped[datetime | None] = mapped_column(DateTimeUTC)
+    needs_review: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
 class EmailThread(Base, TimestampMixin):
     __tablename__ = "email_threads"
+    __table_args__ = (
+        UniqueConstraint("account_id", "provider_thread_id", name="uq_thread_account_provider"),
+        Index("ix_email_threads_user", "user_id"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
-    provider_thread_id: Mapped[str] = mapped_column(String(300), unique=True)
+    user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("email_accounts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    provider_thread_id: Mapped[str] = mapped_column(String(300))
     application_id: Mapped[int | None] = mapped_column(ForeignKey("applications.id"))
     last_message_at: Mapped[datetime | None] = mapped_column(DateTimeUTC)
 
 
 class RecruitmentEvent(Base, TimestampMixin):
     __tablename__ = "recruitment_events"
+    __table_args__ = (Index("ix_revents_user_app", "user_id", "application_id"),)
     id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
     application_id: Mapped[int | None] = mapped_column(ForeignKey("applications.id"))
     company: Mapped[str | None] = mapped_column(String(200))
     title: Mapped[str | None] = mapped_column(String(300))
@@ -365,6 +401,7 @@ class RecruitmentEvent(Base, TimestampMixin):
     meeting_url: Mapped[str | None] = mapped_column(Text)
     preparation_notes: Mapped[str | None] = mapped_column(Text)
     confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    evidence_message_id: Mapped[int | None] = mapped_column(ForeignKey("email_messages.id", ondelete="SET NULL"))
 
 
 class CalendarEvent(Base, TimestampMixin):
@@ -385,8 +422,14 @@ class CalendarEvent(Base, TimestampMixin):
 
 class Task(Base, TimestampMixin):
     __tablename__ = "tasks"
+    __table_args__ = (
+        UniqueConstraint("user_id", "task_id", name="uq_task_user_id"),
+        UniqueConstraint("user_id", "idempotency_key", name="uq_task_user_idem"),
+        Index("ix_tasks_user_status", "user_id", "status"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
-    task_id: Mapped[str] = mapped_column(String(120), unique=True)
+    user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
+    task_id: Mapped[str] = mapped_column(String(120))
     task_type: Mapped[str] = mapped_column(String(80), index=True)
     payload: Mapped[str | None] = mapped_column(Text)  # JSON
     status: Mapped[str] = mapped_column(String(30), index=True, default="PENDING")
@@ -395,13 +438,17 @@ class Task(Base, TimestampMixin):
     started_at: Mapped[datetime | None] = mapped_column(DateTimeUTC)
     finished_at: Mapped[datetime | None] = mapped_column(DateTimeUTC)
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
-    idempotency_key: Mapped[str | None] = mapped_column(String(200), unique=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(200))
+    schedule_key: Mapped[str | None] = mapped_column(String(200), index=True)
+    interval_minutes: Mapped[int | None] = mapped_column(Integer)
     last_error: Mapped[str | None] = mapped_column(Text)
 
 
 class Notification(Base, TimestampMixin):
     __tablename__ = "notifications"
+    __table_args__ = (Index("ix_notifications_user", "user_id"),)
     id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
     channel: Mapped[str] = mapped_column(String(60))
     recipients: Mapped[str | None] = mapped_column(Text)
     subject: Mapped[str | None] = mapped_column(String(300))
@@ -519,7 +566,14 @@ class EmailAccount(Base, TimestampMixin):
     user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
     provider: Mapped[str] = mapped_column(String(50), nullable=False)  # gmail | imap_smtp | host
     email: Mapped[str] = mapped_column(String(300), nullable=False)
+    preset: Mapped[str] = mapped_column(String(50), default="", nullable=False)
+    incoming_config: Mapped[str | None] = mapped_column(Text)  # canonical JSON, no secrets
+    outgoing_config: Mapped[str | None] = mapped_column(Text)  # canonical JSON, no secrets
+    auth_method: Mapped[str] = mapped_column(String(40), default="app_password", nullable=False)
     credential_ref: Mapped[str | None] = mapped_column(String(300))  # keyring key / env name
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    send_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    receive_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="DISCONNECTED", nullable=False)
     scopes: Mapped[str | None] = mapped_column(Text)  # JSON list
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTimeUTC)
@@ -543,19 +597,24 @@ class ApplicationDraft(Base, TimestampMixin):
     """Prepared-but-not-submitted application. Bound to an approval token."""
 
     __tablename__ = "application_drafts"
-    __table_args__ = (Index("ix_app_drafts_user", "user_id"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "application_id", "status", name="uq_draft_user_app_status"),
+        Index("ix_app_drafts_user", "user_id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
     application_id: Mapped[int] = mapped_column(
         ForeignKey("applications.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("email_accounts.id", ondelete="SET NULL"))
     channel: Mapped[str] = mapped_column(String(40), nullable=False)
     recipient: Mapped[str] = mapped_column(String(300), default="", nullable=False)
     subject: Mapped[str] = mapped_column(String(500), default="", nullable=False)
     body: Mapped[str] = mapped_column(Text, default="", nullable=False)
     resume_version_id: Mapped[int | None] = mapped_column(ForeignKey("resume_versions.id"))
     attachment_path: Mapped[str | None] = mapped_column(Text)
+    attachment_sha256: Mapped[str | None] = mapped_column(String(64), index=True)
     confirmation_token: Mapped[str | None] = mapped_column(String(200), index=True)
     payload_hash: Mapped[str | None] = mapped_column(String(64), index=True)
     status: Mapped[str] = mapped_column(String(30), default="READY", nullable=False)
@@ -579,8 +638,82 @@ class DiscoveryRun(Base, TimestampMixin):
     """Quality/coverage statistics for one discovery run."""
 
     __tablename__ = "discovery_runs"
+    __table_args__ = (Index("ix_discovery_runs_user", "user_id"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
     profile_id: Mapped[int | None] = mapped_column(ForeignKey("search_profiles.id", ondelete="SET NULL"))
+    run_type: Mapped[str] = mapped_column(String(40), default="DISCOVERY", nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="RUNNING", nullable=False)
+    source_url: Mapped[str | None] = mapped_column(Text)
     stats: Mapped[str] = mapped_column(Text, nullable=False)  # JSON
+
+
+class EmailSyncCursor(Base, TimestampMixin):
+    """Per-account incremental sync cursor. No credentials are stored here."""
+
+    __tablename__ = "email_sync_cursors"
+    __table_args__ = (UniqueConstraint("user_id", "account_id", "folder", name="uq_email_cursor"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("email_accounts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    folder: Mapped[str] = mapped_column(String(120), default="INBOX", nullable=False)
+    uid_validity: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    uid_next: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    history_id: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    cursor_updated_at: Mapped[str | None] = mapped_column(String(40))
+
+
+class EmailSendRecord(Base, TimestampMixin):
+    """Durable pre-send record for idempotent, auditable delivery."""
+
+    __tablename__ = "email_send_records"
+    __table_args__ = (
+        UniqueConstraint("user_id", "idempotency_key", name="uq_email_send_idem"),
+        Index("ix_email_send_user_app", "user_id", "application_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("email_accounts.id", ondelete="SET NULL"))
+    application_id: Mapped[int | None] = mapped_column(ForeignKey("applications.id", ondelete="SET NULL"))
+    recipient: Mapped[str] = mapped_column(String(300), nullable=False)
+    subject: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    approved_payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    attachment_sha256: Mapped[str | None] = mapped_column(String(64))
+    rfc_message_id: Mapped[str | None] = mapped_column(String(300), index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    send_status: Mapped[str] = mapped_column(String(40), index=True, nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTimeUTC)
+
+
+class AutomationGrant(Base, TimestampMixin):
+    """Explicit, revocable long-term authorization for AUTO mode."""
+
+    __tablename__ = "automation_grants"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "account_id", "profile_id", "channel", name="uq_automation_grant_scope"
+        ),
+        Index("ix_automation_grants_user", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    grant_id: Mapped[str] = mapped_column(String(120), index=True, nullable=False)
+    user_id: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("email_accounts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    profile_id: Mapped[int | None] = mapped_column(ForeignKey("search_profiles.id", ondelete="SET NULL"))
+    channel: Mapped[str] = mapped_column(String(40), nullable=False)
+    scope: Mapped[str] = mapped_column(Text, default="{}", nullable=False)  # canonical JSON
+    daily_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    weekly_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_per_company: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTimeUTC)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTimeUTC)
