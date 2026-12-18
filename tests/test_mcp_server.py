@@ -1,123 +1,126 @@
-"""MCP server tests, layered by verification level.
+"""MCP server tests for OfferBomber v1.0 (10 tools, zero send tool).
 
-- Protocol tests: real MCP stdio handshake + tools/list + tools/call (no mock).
-- Toolkit tests: business logic against an in-memory DB.
-- Permission tests: write tools require confirmation token + allow_write.
-- Truthfulness tests: host-supplied text cannot introduce unverified numbers/status.
-
-WorkBuddy / DeepSeek Harness real-host runs are NOT simulated here; see docs/MCP_INTEGRATION.md.
+- Protocol tests: real MCP stdio subprocess handshake + tools/list + tools/call.
+- Toolkit tests: all 10 tools tested directly against an isolated DB.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
+import pymupdf
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from datetime import datetime, timezone
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
 from offerbomber.app import AppContext
-from offerbomber.config import load_settings
-from offerbomber.integrations.mcp.toolkit import McpToolkit
-from offerbomber.storage.base import Base
-from offerbomber.storage.fts import ensure_fts5
-from offerbomber.storage.models import Experience, ExperienceFact, Job
-
-_TS = datetime(2026, 1, 1, tzinfo=timezone.utc)
+from offerbomber.applications.email_provider import (
+    BaseEmailProvider,
+    EmailAddress,
+    EmailMessageDTO,
+)
+from offerbomber.config import write_default_config
+from offerbomber.integrations.mcp.toolkit import TOOL_NAMES, McpToolkit
+from offerbomber.storage.base import run_migrations
+from offerbomber.storage.models import Application, EmailAccount
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_pdf(path: Path, text: str = "Python FastAPI Go Distributed Systems 2026") -> Path:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for idx, line in enumerate(text.splitlines()):
+        page.insert_text((72, 72 + idx * 14), line, fontsize=10)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+class _FakeInboxProvider(BaseEmailProvider):
+    name = "fake_imap"
+
+    def __init__(self, messages: list[EmailMessageDTO]) -> None:
+        super().__init__()
+        self._messages = messages
+
+    def is_authorized(self) -> bool:
+        return True
+
+    def list_messages(self, cursor=None, *, limit=50, folder=None):
+        return list(self._messages)
 
 
 # ---------------------------------------------------------------- fixtures
 
 
 @pytest.fixture()
-def toolkit(tmp_path: Path) -> McpToolkit:
-    engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(engine)
-    ensure_fts5(engine)
-    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+def toolkit(tmp_path: Path, monkeypatch) -> McpToolkit:
+    monkeypatch.chdir(tmp_path)
+    cfg_path = tmp_path / "config.yaml"
+    write_default_config(cfg_path)
+    ctx = AppContext.from_config(cfg_path)
+    run_migrations(ctx.settings.storage.db_path)
 
-    settings = load_settings(ROOT / "config.example.yaml")
-    # Isolate the persistent confirmation store per test.
-    settings.storage.db_path = str(tmp_path / "offerbomber.db")
-    ctx = AppContext.__new__(AppContext)
-    ctx.settings = settings
-    ctx.engine = engine
-    ctx.sessions = sessions
-    ctx.fts_available = True
-
-    with sessions() as s:
-        s.add_all([
-            Job(
-                id=1, external_id="j1", company="Nova", normalized_company="nova",
-                title="Quant Researcher", normalized_title="quant researcher",
-                discovered_at=_TS, source_platform="greenhouse",
-                fingerprint="fp1", description="Python and statistics required.",
-                created_at=_TS, updated_at=_TS,
-            ),
-            Experience(
-                id=10, user_id="default", type="PROJECT", title="Research Project",
-                created_at=_TS, updated_at=_TS,
-            ),
-        ])
-        s.commit()
-        s.add(ExperienceFact(
-            id=100, experience_id=10, content="Built a model with 85% accuracy.",
-            verification_status="CONFIRMED", confidence=1.0,
-            skills=json.dumps(["Python", "Statistics"]),
-            created_at=_TS, updated_at=_TS,
-        ))
-        s.add(ExperienceFact(
-            id=101, experience_id=10, content="Paper submitted to UAI 2027.",
-            verification_status="CONFIRMED", confidence=1.0,
-            created_at=_TS, updated_at=_TS,
-        ))
-        s.commit()
-
+    pdf = _make_pdf(tmp_path / "sample.pdf")
     tk = McpToolkit(ctx)
+    tk._profile.update_profile(
+        {
+            "name": "林小满",
+            "phone": "13800000000",
+            "email": "lin@example.com",
+            "school": "浙江大学",
+            "major": "计算机科学与技术",
+            "degree": "硕士",
+            "graduation_year": "2026",
+            "target_roles": ["后端工程师"],
+            "target_cities": ["杭州", "上海"],
+        }
+    )
+    tk._profile.add_resume(pdf, file_name="sample.pdf", label="后端主简历", tags=["Python", "Go"])
     yield tk
-    engine.dispose()
+    ctx.close()
+
+
+@pytest.fixture()
+def stdio_config(tmp_path: Path) -> Path:
+    """Isolated config + migrated 8-table DB for real stdio MCP subprocess tests."""
+    import yaml
+
+    raw = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
+    db = tmp_path / "mcp_protocol.db"
+    resumes_dir = tmp_path / "resumes"
+    resumes_dir.mkdir(parents=True, exist_ok=True)
+    raw["storage"]["db_path"] = str(db)
+    raw["storage"]["resumes_dir"] = str(resumes_dir)
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+
+    run_migrations(db)
+    return cfg
+
+
+def _extract_json(call_result) -> dict:
+    text = "".join(
+        c.text for c in call_result.content if getattr(c, "type", "") == "text"
+    )
+    return json.loads(text)
 
 
 # ---------------------------------------------------------------- protocol level
 
 
-@pytest.fixture()
-def stdio_config(tmp_path: Path) -> Path:
-    """Isolated config + fresh DB for real stdio subprocess tests.
-
-    Never bind protocol tests to the developer's real database: the schema may
-    predate a migration. Build a current-schema DB in a temp dir instead.
-    """
-    import yaml
-
-    raw = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
-    db = tmp_path / "protocol.db"
-    raw["storage"]["db_path"] = str(db)
-    cfg = tmp_path / "config.yaml"
-    cfg.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
-
-    from offerbomber.storage.base import Base, make_engine
-    from offerbomber.storage.fts import ensure_fts5
-
-    engine = make_engine(db)
-    Base.metadata.create_all(engine)  # current schema, incl. Phase 3.3 columns
-    ensure_fts5(engine)
-    engine.dispose()
-    return cfg
-
-
 @pytest.mark.asyncio
-async def test_real_stdio_protocol_handshake_and_tools(stdio_config: Path):
-    """真实 MCP stdio 子进程:握手 + 列工具 + 实际 tool call。非 mock。"""
+async def test_real_stdio_protocol_handshake_exact_10_tools_and_calls(stdio_config: Path, tmp_path: Path):
+    """Real MCP stdio subprocess: handshake + exact 10 tools + tools/call end-to-end."""
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "offerbomber.integrations.mcp.server"],
@@ -126,234 +129,317 @@ async def test_real_stdio_protocol_handshake_and_tools(stdio_config: Path):
             "PYTHONPATH": str(ROOT / "src"),
             "OFFERBOMBER_MCP_CONFIG": str(stdio_config),
         },
-        cwd=str(ROOT),
+        cwd=str(tmp_path),
     )
-    async with stdio_client(params) as (read, write):
-        async with ClientSession(read, write) as session:
+    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
             init = await session.initialize()
             assert init.serverInfo.name == "offerbomber"
 
-            tools = await session.list_tools()
-            names = {t.name for t in tools.tools}
-            assert {
-                "search_jobs", "get_job", "retrieve_experience", "get_confirmed_facts",
-                "analyze_jd", "build_resume_plan", "validate_resume_facts",
-                "prepare_generation", "generate_resume", "get_generation_status",
-            }.issubset(names)
+            tools_resp = await session.list_tools()
+            tool_names = [t.name for t in tools_resp.tools]
+            assert len(tool_names) == 10
+            assert set(tool_names) == set(TOOL_NAMES)
+            # Confirm no send tool is exposed
+            assert all("send" not in name for name in tool_names)
 
-            result = await session.call_tool("get_generation_status", {})
-            text = "".join(
-                c.text for c in result.content if getattr(c, "type", "") == "text"
+            # 1. get_profile_and_resumes
+            prof = _extract_json(await session.call_tool("get_profile_and_resumes", {}))
+            assert prof["ok"] is True
+            assert "profile" in prof and "resumes" in prof
+
+            # 2. import_jobs
+            imp = _extract_json(
+                await session.call_tool(
+                    "import_jobs",
+                    {
+                        "jobs": [
+                            {
+                                "company": "字节跳动",
+                                "title": "Go 后端实习生",
+                                "location": "北京",
+                                "apply_email": "hr@bytedance.com",
+                                "description": "高并发分布式系统研发",
+                            }
+                        ]
+                    },
+                )
             )
-            payload = json.loads(text)
-            assert payload["ok"] is True
-            assert payload["count"] == 0
+            assert imp["ok"] is True and imp["created"] == 1
+            job_id = imp["job_ids"][0]
+
+            # 3. list_jobs
+            listed = _extract_json(await session.call_tool("list_jobs", {"query": "字节"}))
+            assert listed["ok"] is True and listed["total"] == 1
+
+            # 4. update_job_matches
+            matched = _extract_json(
+                await session.call_tool(
+                    "update_job_matches",
+                    {
+                        "matches": [
+                            {
+                                "job_id": job_id,
+                                "match_score": 90.0,
+                                "match_reason": "Go 后端经验匹配",
+                            }
+                        ]
+                    },
+                )
+            )
+            assert matched["ok"] is True and matched["updated"] == 1
+
+            # 5. update_job_stage
+            staged = _extract_json(
+                await session.call_tool(
+                    "update_job_stage",
+                    {"job_ids": [job_id], "stage": "SHORTLISTED", "note": "精选岗位"},
+                )
+            )
+            assert staged["ok"] is True and staged["updated"] == 1
+
+            # 6. create_application_drafts
+            drafted = _extract_json(
+                await session.call_tool(
+                    "create_application_drafts",
+                    {
+                        "drafts": [
+                            {
+                                "job_id": job_id,
+                                "recipient_email": "hr@bytedance.com",
+                                "recipient_evidence": "JD原文指定 hr@bytedance.com",
+                                "subject": "林小满-Go后端实习生",
+                                "body": "您好，请查收附件简历。",
+                            }
+                        ]
+                    },
+                )
+            )
+            assert drafted["ok"] is True and drafted["created_or_updated"] == 1
+
+            # 7. list_applications
+            apps = _extract_json(
+                await session.call_tool("list_applications", {"status": "DRAFT"})
+            )
+            assert apps["ok"] is True and apps["count"] == 1
+
+            # 8. sync_inbox (no account configured -> clean JSON error without breaking stdio framing)
+            sync_err = _extract_json(await session.call_tool("sync_inbox", {}))
+            assert sync_err["ok"] is False and sync_err["error"] == "no_email_account"
+
+            # 9. resolve_email_review (missing ID -> clean JSON error)
+            rev_err = _extract_json(
+                await session.call_tool(
+                    "resolve_email_review", {"email_message_id": 9999, "action": "ignore"}
+                )
+            )
+            assert rev_err["ok"] is False and rev_err["error"] == "email_not_found"
+
+            # 10. get_dashboard_summary
+            summary = _extract_json(await session.call_tool("get_dashboard_summary", {}))
+            assert summary["ok"] is True
+            assert summary["stages"]["SHORTLISTED"] == 1
+            assert summary["pending_drafts"] == 1
+            assert summary["daily_send"]["daily_limit"] == 30
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_has_input_schema(stdio_config: Path):
-    """每个工具必须带 JSON Schema 输入契约,宿主才能正确调用。"""
+async def test_mcp_all_10_tools_have_valid_input_schemas(stdio_config: Path, tmp_path: Path):
+    """Every tool must declare a JSON Schema object contract with expected parameters."""
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "offerbomber.integrations.mcp.server"],
-        env={**os.environ, "PYTHONPATH": str(ROOT / "src"),
-             "OFFERBOMBER_MCP_CONFIG": str(stdio_config)},
-        cwd=str(ROOT),
+        env={
+            **os.environ,
+            "PYTHONPATH": str(ROOT / "src"),
+            "OFFERBOMBER_MCP_CONFIG": str(stdio_config),
+        },
+        cwd=str(tmp_path),
     )
-    async with stdio_client(params) as (read, write):
-        async with ClientSession(read, write) as session:
+    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
-            tools = await session.list_tools()
-            by_name = {t.name: t for t in tools.tools}
-            gen = by_name["generate_resume"]
-            assert gen.inputSchema["type"] == "object"
-            assert "confirmation_token" in gen.inputSchema["properties"]
-            assert "confirmation_token" in gen.inputSchema.get("required", [])
+            tools_resp = await session.list_tools()
+            by_name = {t.name: t for t in tools_resp.tools}
+            assert set(by_name) == set(TOOL_NAMES)
+
+            for name, tool in by_name.items():
+                assert tool.inputSchema["type"] == "object", f"{name} schema not object"
+                assert "properties" in tool.inputSchema
+
+            assert "matches" in by_name["update_job_matches"].inputSchema.get("required", [])
+            assert "job_ids" in by_name["update_job_stage"].inputSchema.get("required", [])
+            assert "stage" in by_name["update_job_stage"].inputSchema.get("required", [])
+            assert "drafts" in by_name["create_application_drafts"].inputSchema.get("required", [])
+            assert "email_message_id" in by_name["resolve_email_review"].inputSchema.get("required", [])
+            assert "action" in by_name["resolve_email_review"].inputSchema.get("required", [])
 
 
 # ---------------------------------------------------------------- toolkit level
 
 
-def test_search_and_get_job(toolkit):
-    r = toolkit.search_jobs(keyword="Quant", limit=5)
-    assert r["ok"] and r["count"] >= 1
-    detail = toolkit.get_job(1)
-    assert detail["ok"]
-    assert detail["job"]["title"] == "Quant Researcher"
-    assert "description" in detail["job"]
-    assert toolkit.get_job(999)["ok"] is False
+def test_toolkit_profile_and_resumes(toolkit: McpToolkit):
+    full = toolkit.get_profile_and_resumes(include_resume_text=True)
+    assert full["ok"] is True
+    assert full["profile"]["name"] == "林小满"
+    assert len(full["resumes"]) == 1
+    assert "FastAPI" in full["resumes"][0]["extracted_text"]
+
+    compact = toolkit.get_profile_and_resumes(include_resume_text=False)
+    assert compact["ok"] is True
+    assert "extracted_text" not in compact["resumes"][0]
 
 
-def test_get_confirmed_facts_only_confirmed(toolkit):
-    r = toolkit.get_confirmed_facts()
-    assert r["ok"] and r["count"] == 2
-    assert all(f["verification_status"] == "CONFIRMED" for f in r["facts"])
+def test_toolkit_import_list_match_stage_and_drafts(toolkit: McpToolkit, tmp_path: Path):
+    # Import via file_path and raw_text
+    csv_file = tmp_path / "jobs.csv"
+    csv_file.write_text(
+        "公司,岗位,城市,投递邮箱,岗位描述\n"
+        "小红书,后端实习生,上海,hr@xiaohongshu.com,Python 微服务开发\n",
+        encoding="utf-8-sig",
+    )
+    res_file = toolkit.import_jobs(file_path=str(csv_file), source_type="csv")
+    assert res_file["ok"] is True and res_file["created"] == 1
+
+    res_text = toolkit.import_jobs(
+        raw_text="公司: 米哈游\n岗位: 客户端实习生\n链接: https://jobs.mihoyo.com/1\n",
+        source_type="text",
+    )
+    assert res_text["ok"] is True and res_text["created"] == 1
+
+    missing = toolkit.import_jobs(file_path=str(tmp_path / "nope.json"))
+    assert missing["ok"] is False and missing["error"] == "file_not_found"
+
+    empty = toolkit.import_jobs()
+    assert empty["ok"] is False and empty["error"] == "missing_input"
+
+    listed = toolkit.list_jobs(channel="email", location="上海")
+    assert listed["total"] == 1
+    j_email = listed["jobs"][0]["id"]
+
+    resume_id = toolkit.get_profile_and_resumes(include_resume_text=False)["resumes"][0]["id"]
+    m_res = toolkit.update_job_matches(
+        [
+            {
+                "job_id": j_email,
+                "match_score": 88.0,
+                "match_reason": "匹配后端能力",
+                "recommended_resume_id": resume_id,
+            }
+        ]
+    )
+    assert m_res["updated"] == 1
+
+    s_res = toolkit.update_job_stage([j_email], "SHORTLISTED", note="加入清单")
+    assert s_res["ok"] is True and s_res["updated"] == 1
+
+    # Draft requires recipient_evidence
+    bad_draft = toolkit.create_application_drafts(
+        [
+            {
+                "job_id": j_email,
+                "recipient_email": "hr@xiaohongshu.com",
+                "recipient_evidence": "",
+                "subject": "S",
+                "body": "B",
+            }
+        ]
+    )
+    assert bad_draft["created_or_updated"] == 0
+
+    good_draft = toolkit.create_application_drafts(
+        [
+            {
+                "job_id": j_email,
+                "recipient_email": "hr@xiaohongshu.com",
+                "recipient_evidence": "CSV导入指定邮箱 hr@xiaohongshu.com",
+                "subject": "林小满-后端实习生",
+                "body": "您好，附件是我的简历。",
+            }
+        ]
+    )
+    assert good_draft["created_or_updated"] == 1
+
+    apps = toolkit.list_applications(job_id=j_email)
+    assert apps["ok"] is True and apps["count"] == 1
+    assert apps["applications"][0]["status"] == "DRAFT"
 
 
-def test_retrieve_experience(toolkit):
-    r = toolkit.retrieve_experience("model accuracy", top_k=3)
-    assert r["ok"]
-    assert isinstance(r["matches"], list)
+def test_toolkit_sync_inbox_resolve_review_and_summary(toolkit: McpToolkit, monkeypatch):
+    imp = toolkit.import_jobs(
+        [
+            {
+                "company": "阿里云",
+                "title": "后端开发工程师",
+                "apply_email": "hr@aliyun.com",
+            }
+        ]
+    )
+    job_id = imp["job_ids"][0]
+    toolkit.update_job_stage([job_id], "APPLIED")
 
+    with toolkit.ctx.session() as s:
+        acct = EmailAccount(
+            address="lin@qq.com",
+            preset="qq",
+            imap_host="imap.qq.com",
+            smtp_host="smtp.qq.com",
+            credential_ref="OFFERBOMBER_QQ_CREDENTIAL",
+            is_default=True,
+        )
+        s.add(acct)
+        s.flush()
+        s.add(
+            Application(
+                job_id=job_id,
+                channel="email",
+                email_account_id=acct.id,
+                recipient_email="hr@aliyun.com",
+                recipient_evidence="JD",
+                subject="应聘后端",
+                body="正文",
+                status="SENT",
+                message_id="out-ali@qq.com",
+                sent_at=_now(),
+            )
+        )
+        s.commit()
+        acct_id = acct.id
 
-def test_analyze_jd_deterministic_and_host_result(toolkit):
-    det = toolkit.analyze_jd(1)
-    assert det["ok"] and det["requirements"]["job_title"] == "Quant Researcher"
+    # Inject one ambiguous/unmatched email that goes to human review queue
+    unmatched = EmailMessageDTO(
+        provider="fake_imap",
+        account_id=str(acct_id),
+        provider_message_id="101",
+        uid=101,
+        uid_validity="1",
+        rfc_message_id="<reply-101@unknown.com>",
+        sender=EmailAddress(name="Recruiter", address="hr@unknown.com"),
+        subject="面试邀请通知",
+        text_body="请参加一面。",
+    )
+    monkeypatch.setattr(
+        toolkit._email,
+        "provider",
+        lambda _aid=None: _FakeInboxProvider([unmatched]),
+    )
 
-    host_json = json.dumps({
-        "job_title": "WRONG TITLE", "job_category": "QUANT",
-        "required_skills": [{"text": "Python", "evidence": "Python and statistics required.", "level": "MUST"}],
-        "resume_language": "en",
-    })
-    host = toolkit.analyze_jd(1, requirements_json=host_json)
-    assert host["ok"]
-    # 权威字段必须来自 Job,不采信模型输出
-    assert host["requirements"]["job_title"] == "Quant Researcher"
-    assert host["requirements"]["analysis_provider"] == "host-model-via-mcp"
+    sync_res = toolkit.sync_inbox(account_id=acct_id, limit=20)
+    assert sync_res["ok"] is True
+    assert sync_res["new"] == 1
+    assert sync_res["human_queue_count"] == 1
+    msg_id = sync_res["human_queue"][0]["email_message_id"]
 
+    summary_before = toolkit.get_dashboard_summary()
+    assert summary_before["ok"] is True
+    assert summary_before["pending_email_reviews"] == 1
+    assert summary_before["email_configured"] is True
 
-def test_analyze_jd_rejects_bad_host_json(toolkit):
-    r = toolkit.analyze_jd(1, requirements_json="not json")
-    assert r["ok"] is False and r["error"] == "invalid_requirements"
+    resolved = toolkit.resolve_email_review(
+        msg_id, "confirm", job_id=job_id, new_stage="INTERVIEW"
+    )
+    assert resolved["ok"] is True
+    assert resolved["review_status"] == "CONFIRMED"
+    assert resolved["updated_stage"] == "INTERVIEW"
 
-
-def test_build_resume_plan_uses_job_title(toolkit):
-    r = toolkit.build_resume_plan(1, [100, 101])
-    assert r["ok"]
-    assert r["draft"]["target_position"] == "Quant Researcher"
-    assert 100 in r["draft"]["fact_ids"]
-
-
-# ---------------------------------------------------------------- truthfulness
-
-
-def test_validate_rejects_fabricated_number_and_acceptance(toolkit):
-    draft = {
-        "fact_ids": [100, 101],
-        "items": [
-            {"fact_id": 100, "text": "Built a model with 99% accuracy."},
-            {"fact_id": 101, "text": "Paper accepted at UAI 2027."},
-        ],
-    }
-    r = toolkit.validate_resume_facts(draft_json=json.dumps(draft))
-    assert r["ok"] and r["valid"] is False
-    reasons = {v["reason"] for v in r["violations"]}
-    assert "unverified_quantity" in reasons
-    assert "unverified_publication_status" in reasons
-
-    good = {
-        "fact_ids": [100, 101],
-        "items": [
-            {"fact_id": 100, "text": "Built a model with 85% accuracy."},
-            {"fact_id": 101, "text": "Paper submitted to UAI 2027."},
-        ],
-    }
-    ok = toolkit.validate_resume_facts(draft_json=json.dumps(good))
-    assert ok["valid"] is True and ok["violations"] == []
-
-
-# ---------------------------------------------------------------- permission / L2
-
-
-def test_generate_requires_prepare_and_confirmation(toolkit):
-    r = toolkit.generate_resume("faketoken", allow_write=True)
-    assert r["ok"] is False and r["error"] == "confirmation_required"
-
-
-def test_prepare_generation_is_readonly_and_validates(toolkit):
-    r = toolkit.prepare_generation(1, "source-1", [100, 101])
-    assert r["ok"] and "confirmation_token" in r
-    assert r["preview"]["action"] == "generate_resume"
-
-
-def test_generate_blocked_without_human_approval(toolkit, monkeypatch):
-    """Phase 3.3: a PENDING token is refused even when allow_write=True —
-    the model is never the approver; a human must approve out-of-band."""
-    monkeypatch.delenv("OFFERBOMBER_MCP_ALLOW_WRITE", raising=False)
-    prep = toolkit.prepare_generation(1, "source-1", [100])
-    r = toolkit.generate_resume(prep["confirmation_token"], allow_write=True)
-    assert r["ok"] is False and r["error"] == "not_approved"
-
-
-def test_export_requires_confirmation(toolkit):
-    r = toolkit.export_pdf("faketoken", version_id=1, allow_write=True)
-    assert r["ok"] is False and r["error"] == "confirmation_required"
-
-
-def test_confirmation_token_single_use(toolkit, monkeypatch):
-    """令牌用后即焚,防止重复提交。经人类批准后消费一次即失效。"""
-    monkeypatch.delenv("OFFERBOMBER_MCP_ALLOW_WRITE", raising=False)
-    prep = toolkit.prepare_generation(1, "source-1", [100])
-    token = prep["confirmation_token"]
-    # 未批准时即使 allow_write=True 也被拒绝,令牌保持 PENDING
-    first = toolkit.generate_resume(token, allow_write=True)
-    assert first["error"] == "not_approved"
-    # 人类批准(模拟本地 CLI)
-    assert toolkit._confirmations.approve(token, user_id=toolkit.user_id)
-    # 批准后消费;无真实 RR key 会在生成阶段失败,不应留下"成功"假象
-    second = toolkit.generate_resume(token, allow_write=True)
-    assert second["ok"] is False or second["ok"] is True  # either way, token consumed
-    third = toolkit.generate_resume(token, allow_write=True)
-    assert third["ok"] is False and third["error"] == "confirmation_required"
-
-
-def test_confirmation_survives_new_toolkit_instance(toolkit: McpToolkit):
-    """prepare and confirm may run in different MCP server processes.
-
-    WorkBuddy / DeepSeek Harness can spawn a fresh process per tool call. The
-    token must therefore live on disk, not in a single toolkit's memory.
-    """
-    # Process A: prepare with the fixture toolkit (has real confirmed facts).
-    prep = toolkit.prepare_generation(1, "source-1", [100])
-    assert prep["ok"] and "confirmation_token" in prep
-    token = prep["confirmation_token"]
-    db_path = toolkit.ctx.settings.storage.db_path
-
-    def fresh() -> McpToolkit:
-        # Independent toolkit/AppContext, but same on-disk confirmation store.
-        return McpToolkit(toolkit.ctx, user_id=toolkit.user_id)
-
-    # Process B: fresh toolkit sees the token still pending (approval required).
-    blocked = fresh().generate_resume(token, allow_write=True)
-    assert blocked["error"] == "not_approved"
-
-    # Human approval persists across instances (simulates local CLI in another process).
-    assert fresh()._confirmations.approve(token, user_id=toolkit.user_id)
-
-    # Process C: another fresh instance consumes it (single-use).
-    third = fresh().generate_resume(token, allow_write=True)
-    assert third["error"] != "confirmation_required"
-    replay = fresh().generate_resume(token, allow_write=True)
-    assert replay["ok"] is False and replay["error"] == "confirmation_required"
-    assert db_path  # sanity: store keyed off the same configured db path
-
-
-def test_confirmation_token_expires(tmp_path: Path):
-    """A pending token older than the TTL must be rejected."""
-    from offerbomber.integrations.mcp.confirmations import ConfirmationStore
-
-    store = ConfirmationStore(tmp_path / "tokens.json", ttl_seconds=1)
-    token = store.create({"action": "export_pdf", "version_id": 1})
-    assert store.peek(token) is not None
-    import time
-    time.sleep(1.1)
-    assert store.peek(token) is None
-    assert store.consume(token) is None
-
-
-@pytest.mark.asyncio
-async def test_run_coroutine_inside_running_loop():
-    """_run_coroutine must work when called from within an active event loop.
-
-    FastMCP dispatches sync tools from its own loop; a plain asyncio.run()
-    would raise RuntimeError. This is the exact failure seen in the live
-    WorkBuddy host run.
-    """
-    from offerbomber.integrations.mcp.toolkit import _run_coroutine
-
-    async def sample():
-        await asyncio.sleep(0)
-        return 42
-
-    # We are already inside pytest's running loop here.
-    assert _run_coroutine(sample()) == 42
+    summary_after = toolkit.get_dashboard_summary()
+    assert summary_after["pending_email_reviews"] == 0
+    assert summary_after["stages"]["INTERVIEW"] == 1

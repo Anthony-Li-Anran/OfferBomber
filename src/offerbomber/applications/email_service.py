@@ -1,410 +1,546 @@
-"""Unified mailbox service: one provider-agnostic entry point for CLI/MCP."""
+"""Unified v1 mailbox service over the 8-table EmailAccount/EmailMessage schema."""
 
 from __future__ import annotations
 
-import json
-from datetime import datetime, timezone
-from pathlib import Path
+import hashlib
+import imaplib
+import smtplib
+from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session, sessionmaker
 
-from ..config import Settings
-from ..feedback.classifier import EmailClassifier
-from ..feedback.sync import InboxSyncService
-from ..notifications.provider import LocalFileProvider, NotificationMessage, NotificationService
-from ..storage.models import (
-    EmailAccount, EmailMessage, EmailSyncCursor, RecruitmentEvent,
+from offerbomber.applications.email_presets import (
+    PRESETS,
+    EmailPreset,
+    preset_for_address,
 )
-from .email_provider import (
-    AuthConfig, BaseEmailProvider, CredentialStore, DraftResult, EmailMessageDTO,
-    EmailProvider, GmailOAuthProvider, ImapSmtpProvider, IncomingConfig,
-    OutgoingConfig, PreparedMessage, ProviderCapability, ProviderUnavailable,
-    SentMessage, SyncCursor, UnsupportedOperation,
+from offerbomber.applications.email_provider import (
+    AuthConfig,
+    CredentialStore,
+    EmailMessageDTO,
+    EmailProvider,
+    ImapSmtpProvider,
+    IncomingConfig,
+    OutgoingConfig,
+    PreparedMessage,
+    ProviderCapability,
+    ProviderUnavailable,
+    SentMessage,
+    SyncCursor,
+    is_valid_email,
 )
+from offerbomber.config import Settings
+from offerbomber.feedback.classifier import EmailClassifier
+from offerbomber.feedback.sync import InboxSyncService
+from offerbomber.storage.models import EmailAccount, EmailMessage
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
-def _canonical(value: dict[str, Any]) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+def _addr_ref(address: str) -> str:
+    digest = hashlib.sha256(address.strip().lower().encode("utf-8")).hexdigest()[:12].upper()
+    return f"OFFERBOMBER_MAIL_{digest}"
 
 
 class EmailService:
-    def __init__(self, sessions: sessionmaker, settings: Settings, *, user_id: str = "default") -> None:
+    """Manage email accounts, credentials (keyring/0600 file), doctor checks, and inbox sync."""
+
+    def __init__(
+        self,
+        sessions: sessionmaker[Session],
+        settings: Settings,
+        *,
+        credential_store: CredentialStore | None = None,
+    ) -> None:
         self.sessions = sessions
         self.settings = settings
-        self.user_id = user_id
-        self.credentials = CredentialStore()
-        self._sync = InboxSyncService(sessions, user_id=user_id)
+        self.credentials = credential_store or CredentialStore()
+        self._sync = InboxSyncService(sessions)
         self._classifier = EmailClassifier()
-        self._ensure_schema()
-
-    def _ensure_schema(self) -> None:
-        with self.sessions() as session:
-            bind = session.get_bind()
-            for model in (EmailAccount, EmailSyncCursor, EmailMessage, RecruitmentEvent):
-                model.__table__.create(bind=bind, checkfirst=True)
-
-    # ---------------- account registry ----------------
-
-    def ensure_config_accounts(self) -> None:
-        """Import configured accounts into the user-scoped registry once."""
-        for item in self.settings.email.accounts:
-            with self.sessions() as session:
-                existing = session.execute(
-                    select(EmailAccount).where(
-                        EmailAccount.user_id == self.user_id,
-                        EmailAccount.email == item.account,
-                    )
-                ).scalar_one_or_none()
-                if existing is not None:
-                    continue
-                session.add(EmailAccount(
-                    user_id=self.user_id,
-                    provider=item.provider,
-                    email=item.account,
-                    preset=item.preset,
-                    incoming_config=_canonical(item.incoming.model_dump()),
-                    outgoing_config=_canonical(item.outgoing.model_dump()),
-                    auth_method=item.auth.method,
-                    credential_ref=item.auth.credential_ref,
-                    is_default=item.is_default or not item.account,
-                    send_enabled=item.send_enabled,
-                    receive_enabled=item.receive_enabled,
-                    status="DISCONNECTED",
-                    created_at=_now(), updated_at=_now(),
-                ))
-                session.commit()
-
-    def add_account(
-        self,
-        account: str,
-        *,
-        provider: str = "imap_smtp",
-        preset: str = "",
-        incoming: dict[str, Any] | None = None,
-        outgoing: dict[str, Any] | None = None,
-        auth_method: str = "app_password",
-        credential_ref: str = "",
-        is_default: bool = False,
-        send_enabled: bool = True,
-        receive_enabled: bool = True,
-    ) -> dict[str, Any]:
-        with self.sessions() as session:
-            row = session.execute(
-                select(EmailAccount).where(
-                    EmailAccount.user_id == self.user_id, EmailAccount.email == account
-                )
-            ).scalar_one_or_none()
-            if row is None:
-                row = EmailAccount(
-                    user_id=self.user_id, email=account, created_at=_now(), updated_at=_now()
-                )
-                session.add(row)
-            row.provider = provider
-            row.preset = preset
-            row.incoming_config = _canonical(incoming or {})
-            row.outgoing_config = _canonical(outgoing or {})
-            row.auth_method = auth_method
-            row.credential_ref = credential_ref
-            row.is_default = is_default
-            row.send_enabled = send_enabled
-            row.receive_enabled = receive_enabled
-            row.status = "CONFIGURED"
-            row.updated_at = _now()
-            session.commit()
-            session.refresh(row)
-            return self._account_dict(row)
-
-    def list_accounts(self) -> list[dict[str, Any]]:
-        with self.sessions() as session:
-            rows = session.execute(
-                select(EmailAccount).where(EmailAccount.user_id == self.user_id).order_by(EmailAccount.id)
-            ).scalars().all()
-            return [self._account_dict(row) for row in rows]
-
-    def disconnect(self, account_id: int) -> dict[str, Any]:
-        with self.sessions() as session:
-            row = session.get(EmailAccount, account_id)
-            if row is None or row.user_id != self.user_id:
-                return {"ok": False, "error": "account_not_found"}
-            ref = row.credential_ref or ""
-            session.delete(row)
-            session.commit()
-        if ref:
-            try:
-                self.credentials.delete(ref)
-            except ProviderUnavailable:
-                pass
-        return {"ok": True, "account_id": account_id}
 
     @staticmethod
     def _account_dict(row: EmailAccount) -> dict[str, Any]:
         return {
+            "id": row.id,
             "account_id": row.id,
-            "email": row.email,
-            "provider": row.provider,
+            "address": row.address,
             "preset": row.preset,
+            "imap_host": row.imap_host,
+            "imap_port": row.imap_port,
+            "imap_security": row.imap_security,
+            "smtp_host": row.smtp_host,
+            "smtp_port": row.smtp_port,
+            "smtp_security": row.smtp_security,
             "auth_method": row.auth_method,
             "credential_ref": row.credential_ref,
+            "last_uidvalidity": row.last_uidvalidity,
+            "last_synced_uid": row.last_synced_uid,
             "is_default": bool(row.is_default),
-            "send_enabled": bool(row.send_enabled),
-            "receive_enabled": bool(row.receive_enabled),
-            "status": row.status,
-            "last_synced_at": row.last_synced_at.isoformat() if row.last_synced_at else "",
+            "created_at": row.created_at.isoformat() if row.created_at else "",
         }
 
-    def _account_row(self, account_id: int | None = None, email: str | None = None) -> EmailAccount | None:
-        with self.sessions() as session:
-            stmt = select(EmailAccount).where(EmailAccount.user_id == self.user_id)
-            if account_id is not None:
-                stmt = stmt.where(EmailAccount.id == account_id)
-            elif email:
-                stmt = stmt.where(EmailAccount.email == email)
-            elif self.settings.email.default_account:
-                stmt = stmt.where(EmailAccount.email == self.settings.email.default_account)
-            else:
-                stmt = stmt.where(EmailAccount.is_default.is_(True))
-            return session.execute(stmt.order_by(EmailAccount.id).limit(1)).scalar_one_or_none()
+    def _resolve_account_row(
+        self, session: Session, account_id: int | None = None
+    ) -> EmailAccount | None:
+        if account_id is not None:
+            return session.get(EmailAccount, account_id)
+        row = session.execute(
+            select(EmailAccount).where(EmailAccount.is_default.is_(True)).limit(1)
+        ).scalar_one_or_none()
+        if row is None:
+            row = session.execute(
+                select(EmailAccount).order_by(EmailAccount.id).limit(1)
+            ).scalar_one_or_none()
+        return row
 
-    # ---------------- cursor persistence ----------------
+    def setup_account(
+        self,
+        address: str,
+        *,
+        preset: str = "",
+        incoming: dict[str, Any] | None = None,
+        outgoing: dict[str, Any] | None = None,
+        auth_method: str | None = None,
+        credential_ref: str | None = None,
+        secret: str | None = None,
+        backend: str = "auto",
+        is_default: bool = True,
+    ) -> dict[str, Any]:
+        cleaned_addr = (address or "").strip()
+        if not is_valid_email(cleaned_addr):
+            return {
+                "ok": False,
+                "error": "invalid_address",
+                "message": f"invalid email address: {address}",
+            }
+
+        preset_obj: EmailPreset | None = None
+        if preset and preset.strip():
+            preset_obj = PRESETS.get(preset.strip().lower())
+        if preset_obj is None:
+            preset_obj = preset_for_address(cleaned_addr)
+
+        inc = dict(incoming or {})
+        out = dict(outgoing or {})
+
+        imap_host = str(
+            inc.get("host") or (preset_obj.incoming.host if preset_obj else "")
+        ).strip()
+        imap_port = int(inc.get("port") or (preset_obj.incoming.port if preset_obj else 993))
+        imap_security = str(
+            inc.get("security") or (preset_obj.incoming.security if preset_obj else "ssl")
+        ).strip().lower()
+
+        smtp_host = str(
+            out.get("host") or (preset_obj.outgoing.host if preset_obj else "")
+        ).strip()
+        smtp_port = int(out.get("port") or (preset_obj.outgoing.port if preset_obj else 465))
+        smtp_security = str(
+            out.get("security") or (preset_obj.outgoing.security if preset_obj else "ssl")
+        ).strip().lower()
+
+        resolved_auth = str(
+            auth_method or (preset_obj.auth.method if preset_obj else "app_password")
+        ).strip()
+
+        with self.sessions() as session:
+            existing = session.execute(
+                select(EmailAccount).where(EmailAccount.address == cleaned_addr)
+            ).scalar_one_or_none()
+
+            if credential_ref and credential_ref.strip():
+                resolved_ref = credential_ref.strip()
+            elif existing is not None and existing.credential_ref:
+                resolved_ref = existing.credential_ref
+            elif preset_obj is not None and preset_obj.auth.credential_ref:
+                conflict = session.execute(
+                    select(EmailAccount).where(
+                        EmailAccount.credential_ref == preset_obj.auth.credential_ref,
+                        EmailAccount.address != cleaned_addr,
+                    )
+                ).scalar_one_or_none()
+                resolved_ref = (
+                    _addr_ref(cleaned_addr)
+                    if conflict is not None
+                    else preset_obj.auth.credential_ref
+                )
+            else:
+                resolved_ref = _addr_ref(cleaned_addr)
+
+        try:
+            CredentialStore._safe_name(resolved_ref)
+        except ProviderUnavailable as exc:
+            return {"ok": False, "error": "invalid_credential_ref", "message": str(exc)}
+
+        chosen_backend = ""
+        if secret is not None and secret != "":
+            req_backend = (backend or "auto").strip().lower()
+            if req_backend == "auto":
+                chosen_backend = "keyring" if self.credentials.keyring_available() else "file"
+            elif req_backend in {"keyring", "file"}:
+                chosen_backend = req_backend
+            else:
+                return {
+                    "ok": False,
+                    "error": "unsupported_backend",
+                    "message": f"unsupported credential backend: {backend}",
+                }
+
+            payload: dict[str, Any] = {"username": cleaned_addr}
+            if resolved_auth == "oauth2":
+                payload["access_token"] = secret
+            else:
+                payload["password"] = secret
+
+            try:
+                self.credentials.store(resolved_ref, payload, backend=chosen_backend)
+            except ProviderUnavailable as exc:
+                return {
+                    "ok": False,
+                    "error": "credential_store_failed",
+                    "message": str(exc),
+                }
+
+        with self.sessions() as session:
+            row = session.execute(
+                select(EmailAccount).where(EmailAccount.address == cleaned_addr)
+            ).scalar_one_or_none()
+            has_any = (
+                session.execute(select(EmailAccount.id).limit(1)).scalar_one_or_none()
+                is not None
+            )
+            make_default = bool(is_default or not has_any)
+            if make_default:
+                session.execute(update(EmailAccount).values(is_default=False))
+
+            if row is None:
+                row = EmailAccount(
+                    address=cleaned_addr,
+                    created_at=_now(),
+                )
+                session.add(row)
+
+            row.preset = preset_obj.key if preset_obj else (preset.strip().lower() if preset else "")
+            row.imap_host = imap_host
+            row.imap_port = imap_port
+            row.imap_security = imap_security
+            row.smtp_host = smtp_host
+            row.smtp_port = smtp_port
+            row.smtp_security = smtp_security
+            row.auth_method = resolved_auth
+            row.credential_ref = resolved_ref
+            row.is_default = make_default
+            session.commit()
+            session.refresh(row)
+            acct = self._account_dict(row)
+
+        return {
+            "ok": True,
+            **acct,
+            "account": acct,
+            "credential_backend": chosen_backend or "existing",
+        }
+
+    def list_accounts(self) -> list[dict[str, Any]]:
+        with self.sessions() as session:
+            rows = (
+                session.execute(
+                    select(EmailAccount).order_by(EmailAccount.is_default.desc(), EmailAccount.id)
+                )
+                .scalars()
+                .all()
+            )
+            return [self._account_dict(row) for row in rows]
+
+    def get_account(self, account_id: int | None = None) -> dict[str, Any] | None:
+        with self.sessions() as session:
+            row = self._resolve_account_row(session, account_id)
+            return self._account_dict(row) if row is not None else None
 
     def get_sync_cursor(self, account_id: int, folder: str = "INBOX") -> SyncCursor | None:
         with self.sessions() as session:
-            row = session.execute(
-                select(EmailSyncCursor).where(
-                    EmailSyncCursor.user_id == self.user_id,
-                    EmailSyncCursor.account_id == account_id,
-                    EmailSyncCursor.folder == folder,
-                )
-            ).scalar_one_or_none()
+            row = session.get(EmailAccount, account_id)
             if row is None:
                 return None
             return SyncCursor(
-                folder=row.folder,
-                uid_validity=row.uid_validity,
-                uid_next=row.uid_next,
-                history_id=row.history_id,
-                updated_at=row.cursor_updated_at or "",
+                folder=folder,
+                uid_validity=row.last_uidvalidity or "",
+                uid_next=max(1, int(row.last_synced_uid or 0) + 1),
             )
 
     def set_sync_cursor(self, account_id: int, cursor: SyncCursor) -> None:
         with self.sessions() as session:
-            row = session.execute(
-                select(EmailSyncCursor).where(
-                    EmailSyncCursor.user_id == self.user_id,
-                    EmailSyncCursor.account_id == account_id,
-                    EmailSyncCursor.folder == cursor.folder,
-                )
-            ).scalar_one_or_none()
+            row = session.get(EmailAccount, account_id)
             if row is None:
-                row = EmailSyncCursor(
-                    user_id=self.user_id, account_id=account_id, folder=cursor.folder,
-                    created_at=_now(), updated_at=_now(),
-                )
-                session.add(row)
-            row.uid_validity = cursor.uid_validity
-            row.uid_next = cursor.uid_next
-            row.history_id = cursor.history_id
-            row.cursor_updated_at = cursor.updated_at
-            row.updated_at = _now()
+                return
+            row.last_uidvalidity = cursor.uid_validity or ""
+            row.last_synced_uid = max(0, int(cursor.uid_next) - 1)
             session.commit()
 
-    # ---------------- provider construction ----------------
+    def provider(self, account_id: int | None = None) -> ImapSmtpProvider:
+        with self.sessions() as session:
+            row = self._resolve_account_row(session, account_id)
+            if row is None:
+                raise ProviderUnavailable("no email account configured")
+            rid = row.id
+            address = row.address
+            preset_obj = PRESETS.get((row.preset or "").strip().lower())
+            sent_folder = (
+                preset_obj.incoming.sent_folder
+                if preset_obj is not None and preset_obj.incoming.sent_folder
+                else "Sent"
+            )
+            incoming = IncomingConfig(
+                protocol="imap",
+                host=row.imap_host,
+                port=int(row.imap_port),
+                security=row.imap_security,
+                folder="INBOX",
+                sent_folder=sent_folder,
+            )
+            outgoing = OutgoingConfig(
+                protocol="smtp",
+                host=row.smtp_host,
+                port=int(row.smtp_port),
+                security=row.smtp_security,
+            )
+            auth = AuthConfig(
+                method=row.auth_method,
+                credential_ref=row.credential_ref,
+                username=address,
+            )
 
-    def provider(self, account_id: int | None = None) -> EmailProvider:
-        row = self._account_row(account_id)
-        if row is None:
-            raise ProviderUnavailable("no email account configured")
-        if row.provider == "gmail":
-            provider = GmailOAuthProvider(row.credential_ref or "OFFERBOMBER_GMAIL_CREDENTIALS")
-            provider.get_sync_cursor = lambda account, folder="INBOX", rid=row.id: self.get_sync_cursor(rid, folder)
-            provider.set_sync_cursor = lambda account, cursor, rid=row.id: self.set_sync_cursor(rid, cursor)
-            return provider
-        if row.provider != "imap_smtp":
-            raise ProviderUnavailable(f"unsupported email provider: {row.provider}")
-        incoming = IncomingConfig(**json.loads(row.incoming_config or "{}"))
-        outgoing = OutgoingConfig(**json.loads(row.outgoing_config or "{}"))
-        auth = AuthConfig(
-            method=row.auth_method,
-            credential_ref=row.credential_ref or "OFFERBOMBER_MAIL_CREDENTIAL",
-            username=row.email,
-        )
-        provider = ImapSmtpProvider(
-            row.email, incoming, outgoing, auth,
+        prov = ImapSmtpProvider(
+            address,
+            incoming,
+            outgoing,
+            auth,
             timeout=self.settings.email.timeout_seconds,
             allow_insecure_local=self.settings.email.allow_insecure_local,
             credential_store=self.credentials,
         )
-        provider.get_sync_cursor = lambda account, folder="INBOX", rid=row.id: self.get_sync_cursor(rid, folder)
-        provider.set_sync_cursor = lambda account, cursor, rid=row.id: self.set_sync_cursor(rid, cursor)
-        return provider
+        prov.get_sync_cursor = lambda _account, folder="INBOX", acc_id=rid: self.get_sync_cursor(
+            acc_id, folder
+        )
+        prov.set_sync_cursor = lambda _account, cursor, acc_id=rid: self.set_sync_cursor(
+            acc_id, cursor
+        )
+        return prov
 
-    # ---------------- unified operations ----------------
+    def doctor(self, account_id: int | None = None) -> dict[str, Any]:
+        with self.sessions() as session:
+            row = self._resolve_account_row(session, account_id)
+            if row is None:
+                return {
+                    "ok": False,
+                    "imap_ok": False,
+                    "smtp_ok": False,
+                    "detail": "no email account configured",
+                    "capabilities": {},
+                }
+            rid = row.id
+            address = row.address
 
-    def status(self, *, probe: bool = False) -> dict[str, Any]:
-        accounts = self.list_accounts()
-        result: list[dict[str, Any]] = []
-        for item in accounts:
-            entry = dict(item)
-            try:
-                capability = self.provider(item["account_id"]).capabilities()
-                entry["capabilities"] = capability.as_dict()
-                if probe:
-                    entry["health"] = self.provider(item["account_id"]).health_check().as_dict()
-            except ProviderUnavailable as exc:
-                entry["capabilities"] = ProviderCapability(name=item["provider"]).as_dict()
-                entry["health"] = {"ok": False, "detail": type(exc).__name__}
-            result.append(entry)
-        return {"ok": True, "accounts": result, "default": self.settings.email.default_account}
-
-    def health(self, account_id: int | None = None) -> dict[str, Any]:
         try:
-            return self.provider(account_id).health_check().as_dict()
+            prov = self.provider(rid)
         except ProviderUnavailable as exc:
-            return {"ok": False, "detail": type(exc).__name__}
+            return {
+                "ok": False,
+                "account_id": rid,
+                "address": address,
+                "imap_ok": False,
+                "smtp_ok": False,
+                "detail": str(exc),
+                "capabilities": ProviderCapability(name="imap_smtp").as_dict(),
+            }
+
+        imap_ok = False
+        smtp_ok = False
+        details: list[str] = []
+
+        try:
+            imap_client = prov._imap()
+            try:
+                imap_client.logout()
+            except (OSError, imaplib.IMAP4.error):
+                pass
+            imap_ok = True
+        except (ProviderUnavailable, imaplib.IMAP4.error, OSError) as exc:
+            details.append(f"imap: {type(exc).__name__}: {exc}")
+
+        try:
+            smtp_client = prov._smtp()
+            try:
+                smtp_client.quit()
+            except (OSError, smtplib.SMTPException):
+                try:
+                    smtp_client.close()
+                except OSError:
+                    pass
+            smtp_ok = True
+        except (ProviderUnavailable, smtplib.SMTPException, OSError) as exc:
+            details.append(f"smtp: {type(exc).__name__}: {exc}")
+
+        return {
+            "ok": imap_ok and smtp_ok,
+            "account_id": rid,
+            "address": address,
+            "imap_ok": imap_ok,
+            "smtp_ok": smtp_ok,
+            "detail": "; ".join(details) if details else "imap and smtp healthy",
+            "capabilities": prov.capabilities().as_dict(),
+        }
+
+    def disconnect(self, account_id: int) -> dict[str, Any]:
+        with self.sessions() as session:
+            row = session.get(EmailAccount, account_id)
+            if row is None:
+                return {"ok": False, "error": "account_not_found"}
+            ref = row.credential_ref or ""
+            was_default = bool(row.is_default)
+            session.delete(row)
+            session.flush()
+            if was_default:
+                newest = session.execute(
+                    select(EmailAccount).order_by(EmailAccount.id.desc()).limit(1)
+                ).scalar_one_or_none()
+                if newest is not None:
+                    newest.is_default = True
+            session.commit()
+
+        if ref:
+            # Only delete the credential file/keyring entry if no other account shares it.
+            with self.sessions() as session:
+                still_used = (
+                    session.execute(
+                        select(EmailAccount.id)
+                        .where(EmailAccount.credential_ref == ref)
+                        .limit(1)
+                    ).scalar_one_or_none()
+                    is not None
+                )
+            if not still_used:
+                try:
+                    self.credentials.delete(ref)
+                except ProviderUnavailable:
+                    pass
+
+        return {"ok": True, "account_id": account_id}
 
     def sync_inbox(
         self,
         account_id: int | None = None,
         *,
-        since_iso: str | None = None,
         limit: int = 50,
         model_classifications: dict[str, str] | None = None,
+        provider_override: EmailProvider | None = None,
     ) -> dict[str, Any]:
-        row = self._account_row(account_id)
-        if row is None:
-            return {"ok": False, "error": "no_email_account"}
-        if not row.receive_enabled:
-            return {"ok": False, "error": "receive_disabled"}
-        provider = self.provider(row.id)
-        cursor = self.get_sync_cursor(row.id, provider.incoming.folder if hasattr(provider, "incoming") else "INBOX")
-        try:
-            result = self._sync.sync(
-                provider, account_id=row.id, cursor=cursor, limit=limit,
-                model_classifications=model_classifications,
-            )
-        except ProviderUnavailable as exc:
-            return {"ok": False, "error": "sync_failed", "message": type(exc).__name__}
-        if result.get("ok"):
-            with self.sessions() as session:
-                db_row = session.get(EmailAccount, row.id)
-                if db_row:
-                    db_row.last_synced_at = _now()
-                    db_row.status = "CONNECTED"
-                    db_row.updated_at = _now()
-                    session.commit()
-            if result.get("human_queue"):
-                self._notify_review(result["human_queue"])
-        return result
-
-    def _notify_review(self, items: list[dict[str, Any]]) -> None:
-        notification_dir = Path(self.settings.storage.db_path).parent / "notifications"
-        service = NotificationService(
-            self.sessions, [LocalFileProvider(notification_dir / "inbox-review.jsonl")]
-        )
-        service.notify(
-            NotificationMessage(
-                subject=f"OfferBomber: {len(items)} email(s) need human review",
-                body=json.dumps(items[:20], ensure_ascii=False, indent=2),
-                urgency="normal",
-            ),
-            user_id=self.user_id,
-        )
-
-    def create_draft(self, message: PreparedMessage, account_id: int | None = None) -> DraftResult:
-        provider = self.provider(account_id)
-        try:
-            return provider.create_draft(message)
-        except UnsupportedOperation:
-            draft_dir = Path(self.settings.storage.db_path).parent / "drafts" / self.user_id
-            draft_dir.mkdir(parents=True, exist_ok=True)
-            draft_id = f"local-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}-{abs(hash(_canonical(message.__dict__)))}"
-            location = draft_dir / f"{draft_id}.json"
-            payload = {
-                "to": message.to, "subject": message.subject, "body": message.body,
-                "html_body": message.html_body, "attachment_path": message.attachment_path,
-                "created_at": _now().isoformat(),
-            }
-            location.write_text(_canonical(payload), encoding="utf-8")
-            return DraftResult(draft_id=draft_id, location=str(location), local=True)
-
-    def send(self, message: PreparedMessage, idempotency_key: str, account_id: int | None = None) -> SentMessage:
-        row = self._account_row(account_id)
-        if row is not None and not row.send_enabled:
-            raise ProviderUnavailable("send disabled for this account")
-        return self.provider(account_id).send(message, idempotency_key)
-
-    def find_sent_message(
-        self, *, rfc_message_id: str = "", subject: str = "", recipient: str = "",
-        since: str = "", account_id: int | None = None,
-    ) -> EmailMessageDTO | None:
-        try:
-            return self.provider(account_id).find_sent_message(
-                rfc_message_id=rfc_message_id, subject=subject, recipient=recipient, since=since
-            )
-        except ProviderUnavailable:
-            return None
-
-    def classify(self, subject: str, body: str) -> dict[str, Any]:
-        return self._classifier.classify(subject, body).as_dict()
-
-    def list_events(self) -> list[dict[str, Any]]:
         with self.sessions() as session:
-            rows = session.execute(
-                select(RecruitmentEvent).where(RecruitmentEvent.user_id == self.user_id)
-                .order_by(RecruitmentEvent.id.desc())
-            ).scalars().all()
+            row = self._resolve_account_row(session, account_id)
+            if row is None:
+                return {"ok": False, "error": "no_email_account", "human_queue": []}
+            rid = row.id
+            cursor = SyncCursor(
+                folder="INBOX",
+                uid_validity=row.last_uidvalidity or "",
+                uid_next=max(1, int(row.last_synced_uid or 0) + 1),
+            )
+
+        try:
+            prov = provider_override or self.provider(rid)
+        except ProviderUnavailable as exc:
+            return {
+                "ok": False,
+                "error": "provider_unavailable",
+                "message": str(exc),
+                "human_queue": [],
+            }
+
+        return self._sync.sync(
+            prov,
+            account_id=rid,
+            cursor=cursor,
+            limit=limit,
+            model_classifications=model_classifications,
+        )
+
+    def list_reviews(
+        self, *, status: str = "PENDING", limit: int = 100
+    ) -> list[dict[str, Any]]:
+        with self.sessions() as session:
+            stmt = select(EmailMessage)
+            if status and status.strip().upper() != "ALL":
+                stmt = stmt.where(EmailMessage.review_status == status.strip().upper())
+            if status.strip().upper() == "PENDING":
+                stmt = stmt.where(EmailMessage.needs_human_review.is_(True))
+            rows = (
+                session.execute(
+                    stmt.order_by(EmailMessage.id.desc()).limit(max(1, min(int(limit), 500)))
+                )
+                .scalars()
+                .all()
+            )
             return [
                 {
-                    "id": row.id, "type": row.event_type, "company": row.company,
-                    "title": row.title, "starts_at": row.starts_at.isoformat() if row.starts_at else "",
-                    "timezone": row.timezone, "confirmed": bool(row.confirmed),
+                    "id": row.id,
+                    "email_account_id": row.email_account_id,
+                    "uid": row.uid,
+                    "message_id": row.message_id or "",
+                    "in_reply_to": row.in_reply_to or "",
+                    "sender": row.sender or "",
+                    "subject": row.subject or "",
+                    "snippet": row.snippet or "",
+                    "body_text": row.body_text or "",
+                    "received_at": row.received_at.isoformat() if row.received_at else "",
+                    "category": row.category or "UNKNOWN",
+                    "confidence": row.confidence,
+                    "needs_human_review": bool(row.needs_human_review),
+                    "matched_job_id": row.matched_job_id,
+                    "review_status": row.review_status,
+                    "created_at": row.created_at.isoformat() if row.created_at else "",
                 }
                 for row in rows
             ]
 
-
-class HostConnectorProvider(BaseEmailProvider):
-    """Placeholder adapter name for host-provided mail connectors.
-
-    A host connector must be registered explicitly with concrete callables; no
-    credential or network behaviour is inferred from the host name.
-    """
-
-    name = "host"
-
-    def __init__(self, send_fn=None, list_fn=None, get_fn=None) -> None:
-        super().__init__()
-        self._send_fn = send_fn
-        self._list_fn = list_fn
-        self._get_fn = get_fn
-        self.name = "host"
-
-    def capabilities(self) -> ProviderCapability:
-        return ProviderCapability(
-            name=self.name, send=bool(self._send_fn), receive=bool(self._list_fn),
-            incremental=True,
+    def resolve_email_review(
+        self,
+        email_message_id: int,
+        action: str,
+        *,
+        job_id: int | None = None,
+        new_stage: str | None = None,
+    ) -> dict[str, Any]:
+        return self._sync.resolve_email_review(
+            email_message_id, action, job_id=job_id, new_stage=new_stage
         )
 
-    def is_authorized(self) -> bool:
-        return bool(self._send_fn or self._list_fn)
+    def send(
+        self,
+        message: PreparedMessage,
+        idempotency_key: str,
+        account_id: int | None = None,
+    ) -> SentMessage:
+        return self.provider(account_id).send(message, idempotency_key)
 
-    def send(self, message: PreparedMessage, idempotency_key: str) -> SentMessage:
-        if self._send_fn is None:
-            raise UnsupportedOperation("host connector has no send callable")
-        return self._send_fn(message, idempotency_key)
-
-    def list_messages(self, cursor=None, *, limit=50, folder=None) -> list[EmailMessageDTO]:
-        if self._list_fn is None:
-            raise UnsupportedOperation("host connector has no list callable")
-        return list(self._list_fn(cursor, limit, folder))
-
-    def get_message(self, provider_message_id: str, *, folder: str | None = None) -> EmailMessageDTO | None:
-        if self._get_fn is None:
+    def find_sent_message(
+        self,
+        *,
+        rfc_message_id: str = "",
+        subject: str = "",
+        recipient: str = "",
+        since: str = "",
+        account_id: int | None = None,
+    ) -> EmailMessageDTO | None:
+        try:
+            return self.provider(account_id).find_sent_message(
+                rfc_message_id=rfc_message_id,
+                subject=subject,
+                recipient=recipient,
+                since=since,
+            )
+        except ProviderUnavailable:
             return None
-        return self._get_fn(provider_message_id, folder)

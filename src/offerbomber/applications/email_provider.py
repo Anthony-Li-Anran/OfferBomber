@@ -11,6 +11,7 @@ Security invariants:
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import imaplib
 import json
@@ -18,15 +19,14 @@ import os
 import re
 import smtplib
 import ssl
-import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import getaddresses, make_msgid, parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,128}$")
@@ -331,8 +331,8 @@ def parse_mime_message(
     if raw_date:
         try:
             parsed = parsedate_to_datetime(str(raw_date))
-            received = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-            received = received.astimezone(timezone.utc).replace(tzinfo=None)
+            received = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+            received = received.astimezone(UTC).replace(tzinfo=None)
         except (TypeError, ValueError, OverflowError):
             received = None
 
@@ -391,25 +391,40 @@ class CredentialStore:
         if ring is None:
             return False
         try:
-            return bool(ring.get_backend())
-        except Exception:
+            backend = ring.get_backend()
+            if backend is None:
+                return False
+            mod = getattr(type(backend), "__module__", "")
+            name = getattr(type(backend), "__name__", "")
+            if "keyring.backends.fail" in mod or (mod.endswith(".fail") and name == "Keyring"):
+                return False
+            try:
+                from keyring.backends import fail as fail_backend  # type: ignore
+
+                if isinstance(backend, fail_backend.Keyring):
+                    return False
+            except ImportError:
+                pass
+            return True
+        except Exception:  # noqa: BLE001
             return False
 
     def resolve(self, ref: str) -> dict[str, Any]:
         safe_ref = self._safe_name(ref)
-        ring = self._keyring()
-        if ring is not None:
-            try:
-                raw = ring.get_password(self.app_name, safe_ref)
-            except Exception as exc:
-                raise ProviderUnavailable(f"keyring lookup failed: {type(exc).__name__}") from exc
-            if raw:
+        if self.keyring_available():
+            ring = self._keyring()
+            if ring is not None:
                 try:
-                    data = json.loads(raw)
-                except ValueError as exc:
-                    raise ProviderUnavailable("invalid keyring credential payload") from exc
-                if isinstance(data, dict):
-                    return data
+                    raw = ring.get_password(self.app_name, safe_ref)
+                except Exception as exc:
+                    raise ProviderUnavailable(f"keyring lookup failed: {type(exc).__name__}") from exc
+                if raw:
+                    try:
+                        data = json.loads(raw)
+                    except ValueError as exc:
+                        raise ProviderUnavailable("invalid keyring credential payload") from exc
+                    if isinstance(data, dict):
+                        return data
 
         env_value = os.getenv(safe_ref, "")
         if env_value:
@@ -444,7 +459,12 @@ class CredentialStore:
     def store(self, ref: str, data: dict[str, Any], *, backend: str = "keyring") -> str:
         safe_ref = self._safe_name(ref)
         payload = json.dumps(data, ensure_ascii=False)
-        if backend == "keyring":
+        chosen = backend
+        if chosen == "auto":
+            chosen = "keyring" if self.keyring_available() else "file"
+        if chosen == "keyring":
+            if not self.keyring_available():
+                raise ProviderUnavailable("keyring backend unavailable")
             ring = self._keyring()
             if ring is None:
                 raise ProviderUnavailable("keyring backend unavailable")
@@ -453,7 +473,7 @@ class CredentialStore:
             except Exception as exc:
                 raise ProviderUnavailable(f"keyring write failed: {type(exc).__name__}") from exc
             return "keyring"
-        if backend != "file":
+        if chosen != "file":
             raise ProviderUnavailable("unsupported credential backend")
         path = self._path(safe_ref)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -469,12 +489,11 @@ class CredentialStore:
 
     def delete(self, ref: str) -> None:
         safe_ref = self._safe_name(ref)
-        ring = self._keyring()
-        if ring is not None:
-            try:
-                ring.delete_password(self.app_name, safe_ref)
-            except Exception:
-                pass
+        if self.keyring_available():
+            ring = self._keyring()
+            if ring is not None:
+                with contextlib.suppress(Exception):
+                    ring.delete_password(self.app_name, safe_ref)
         path = self._path(safe_ref)
         if path.is_file():
             try:
@@ -769,14 +788,22 @@ class ImapSmtpProvider(BaseEmailProvider):
         cfg = self.outgoing
         if not cfg.host:
             raise ProviderUnavailable("smtp host not configured")
-        if cfg.security == "ssl":
-            client = smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=self.timeout, context=self._ctx())
-        elif cfg.security in {"starttls", "none"}:
-            client = smtplib.SMTP(cfg.host, cfg.port, timeout=self.timeout)
-        else:
-            raise ProviderUnavailable("unsupported smtp security")
         try:
-            code, banner = client.ehlo()
+            if cfg.security == "ssl":
+                client = smtplib.SMTP_SSL(
+                    cfg.host, cfg.port, timeout=self.timeout, context=self._ctx()
+                )
+            elif cfg.security in {"starttls", "none"}:
+                client = smtplib.SMTP(cfg.host, cfg.port, timeout=self.timeout)
+            else:
+                raise ProviderUnavailable("unsupported smtp security")
+        except (OSError, smtplib.SMTPException) as exc:
+            if isinstance(exc, TimeoutError):
+                raise ProviderTimeout("smtp timeout") from exc
+            raise ProviderUnavailable(f"smtp connect failed: {type(exc).__name__}") from exc
+
+        try:
+            code, _banner = client.ehlo()
             if cfg.security == "starttls":
                 if code != 250 or not client.esmtp_features.get("starttls"):
                     raise ProviderUnavailable("smtp STARTTLS not offered")
@@ -794,11 +821,17 @@ class ImapSmtpProvider(BaseEmailProvider):
             if code != 235:
                 raise AuthenticationExpired("smtp authentication rejected")
             return client
-        except (smtplib.SMTPAuthenticationError, AuthenticationExpired):
-            client.close()
+        except AuthenticationExpired:
+            with contextlib.suppress(OSError, smtplib.SMTPException):
+                client.close()
             raise
+        except smtplib.SMTPAuthenticationError as exc:
+            with contextlib.suppress(OSError, smtplib.SMTPException):
+                client.close()
+            raise AuthenticationExpired("smtp authentication rejected") from exc
         except (OSError, smtplib.SMTPException) as exc:
-            client.close()
+            with contextlib.suppress(OSError, smtplib.SMTPException):
+                client.close()
             if isinstance(exc, TimeoutError):
                 raise ProviderTimeout("smtp timeout") from exc
             raise ProviderUnavailable(f"smtp connect failed: {type(exc).__name__}") from exc
@@ -807,12 +840,20 @@ class ImapSmtpProvider(BaseEmailProvider):
         cfg = self.incoming
         if not cfg.host:
             raise ProviderUnavailable("imap host not configured")
-        if cfg.security == "ssl":
-            client = imaplib.IMAP4_SSL(cfg.host, cfg.port, ssl_context=self._ctx(), timeout=self.timeout)
-        elif cfg.security in {"starttls", "none"}:
-            client = imaplib.IMAP4(cfg.host, cfg.port, timeout=self.timeout)
-        else:
-            raise ProviderUnavailable("unsupported imap security")
+        try:
+            if cfg.security == "ssl":
+                client = imaplib.IMAP4_SSL(
+                    cfg.host, cfg.port, ssl_context=self._ctx(), timeout=self.timeout
+                )
+            elif cfg.security in {"starttls", "none"}:
+                client = imaplib.IMAP4(cfg.host, cfg.port, timeout=self.timeout)
+            else:
+                raise ProviderUnavailable("unsupported imap security")
+        except (OSError, imaplib.IMAP4.error) as exc:
+            if isinstance(exc, TimeoutError):
+                raise ProviderTimeout("imap timeout") from exc
+            raise ProviderUnavailable(f"imap connect failed: {type(exc).__name__}") from exc
+
         try:
             if cfg.security == "starttls":
                 code, _ = client.starttls(self._ctx())
@@ -828,23 +869,26 @@ class ImapSmtpProvider(BaseEmailProvider):
             if code != "OK":
                 raise AuthenticationExpired("imap authentication rejected")
             return client
-        except (imaplib.IMAP4.error, AuthenticationExpired):
-            try:
+        except AuthenticationExpired:
+            with contextlib.suppress(OSError, imaplib.IMAP4.error):
                 client.logout()
-            except Exception:
-                pass
             raise
+        except imaplib.IMAP4.error as exc:
+            with contextlib.suppress(OSError, imaplib.IMAP4.error):
+                client.logout()
+            raise AuthenticationExpired(f"imap authentication failed: {type(exc).__name__}") from exc
         except OSError as exc:
-            try:
+            with contextlib.suppress(OSError, imaplib.IMAP4.error):
                 client.close()
-            except Exception:
-                pass
+            if isinstance(exc, TimeoutError):
+                raise ProviderTimeout("imap timeout") from exc
             raise ProviderUnavailable(f"imap connect failed: {type(exc).__name__}") from exc
 
     def is_authorized(self) -> bool:
         try:
             client = self._imap()
-            client.logout()
+            with contextlib.suppress(OSError, imaplib.IMAP4.error):
+                client.logout()
             return True
         except (ProviderUnavailable, imaplib.IMAP4.error):
             return False
@@ -854,21 +898,27 @@ class ImapSmtpProvider(BaseEmailProvider):
             raise RecipientNotVerified("invalid recipient")
         mime = build_mime_message(message, from_address=message.from_address or self.account)
         mime["X-OfferBomber-Idempotency-Key"] = idempotency_key
-        client = self._smtp()
+        client = None
         try:
-            client.sendmail(self.account, [message.to], mime.as_bytes())
-        except (smtplib.SMTPServerDisconnected, TimeoutError, OSError) as exc:
-            raise DeliveryUncertain(f"smtp result unknown after DATA: {type(exc).__name__}") from exc
-        except smtplib.SMTPException as exc:
-            raise ProviderUnavailable(f"smtp send rejected: {type(exc).__name__}") from exc
-        finally:
+            client = self._smtp()
             try:
-                client.quit()
-            except Exception:
-                try:
+                client.sendmail(self.account, [message.to], mime.as_bytes())
+            except (smtplib.SMTPServerDisconnected, TimeoutError, OSError) as exc:
+                raise DeliveryUncertain(
+                    f"smtp result unknown after DATA: {type(exc).__name__}"
+                ) from exc
+            except smtplib.SMTPException as exc:
+                raise ProviderUnavailable(f"smtp send rejected: {type(exc).__name__}") from exc
+        except ProviderUnavailable:
+            raise
+        except (OSError, smtplib.SMTPException) as exc:
+            raise ProviderUnavailable(f"smtp send failed: {type(exc).__name__}") from exc
+        finally:
+            if client is not None:
+                with contextlib.suppress(OSError, smtplib.SMTPException):
+                    client.quit()
+                with contextlib.suppress(OSError, smtplib.SMTPException):
                     client.close()
-                except Exception:
-                    pass
         return SentMessage(
             provider_message_id=str(mime["Message-ID"]),
             thread_id=message.reply_to_thread or "",
@@ -903,7 +953,16 @@ class ImapSmtpProvider(BaseEmailProvider):
         code, data = client.select(folder, readonly=True)
         if code != "OK":
             raise ProviderUnavailable(f"cannot select folder: {folder}")
-        return self._uid_validity(data)
+        validity = self._uid_validity(data)
+        if not validity and hasattr(client, "response"):
+            _, resp_data = client.response("UIDVALIDITY")
+            if resp_data:
+                for item in resp_data:
+                    if isinstance(item, bytes):
+                        raw = item.decode("ascii", errors="ignore").strip()
+                        if raw.isdigit():
+                            return raw
+        return validity
 
     def list_messages(
         self, cursor: SyncCursor | None = None, *, limit: int = 50, folder: str | None = None
@@ -915,8 +974,9 @@ class ImapSmtpProvider(BaseEmailProvider):
         that progress, so a failed message can never skip the rest of a batch.
         """
         target = folder or self.incoming.folder or "INBOX"
-        client = self._imap()
+        client = None
         try:
+            client = self._imap()
             validity = self._select(client, target)
             if cursor and cursor.uid_validity and cursor.uid_validity != validity:
                 # UIDVALIDITY changed: UIDs are no longer comparable. Restart
@@ -963,24 +1023,22 @@ class ImapSmtpProvider(BaseEmailProvider):
                 dto.uid_validity = validity
                 result.append(dto)
             return result
-        except imaplib.IMAP4.error as exc:
+        except (imaplib.IMAP4.error, OSError) as exc:
             raise ProviderUnavailable(f"imap read failed: {type(exc).__name__}") from exc
         finally:
-            try:
-                client.close()
-            except Exception:
-                pass
-            try:
-                client.logout()
-            except Exception:
-                pass
+            if client is not None:
+                with contextlib.suppress(OSError, imaplib.IMAP4.error):
+                    client.close()
+                with contextlib.suppress(OSError, imaplib.IMAP4.error):
+                    client.logout()
 
     def get_message(self, provider_message_id: str, *, folder: str | None = None) -> EmailMessageDTO | None:
         if not provider_message_id.isdigit():
             return None
         target = folder or self.incoming.folder or "INBOX"
-        client = self._imap()
+        client = None
         try:
+            client = self._imap()
             self._select(client, target)
             code, data = client.uid("FETCH", provider_message_id, "(RFC822)")
             if code != "OK":
@@ -992,24 +1050,22 @@ class ImapSmtpProvider(BaseEmailProvider):
                         provider_message_id=uid, folder=target,
                     )
             return None
-        except imaplib.IMAP4.error as exc:
+        except (imaplib.IMAP4.error, OSError) as exc:
             raise ProviderUnavailable(f"imap fetch failed: {type(exc).__name__}") from exc
         finally:
-            try:
-                client.close()
-            except Exception:
-                pass
-            try:
-                client.logout()
-            except Exception:
-                pass
+            if client is not None:
+                with contextlib.suppress(OSError, imaplib.IMAP4.error):
+                    client.close()
+                with contextlib.suppress(OSError, imaplib.IMAP4.error):
+                    client.logout()
 
     def find_sent_message(
         self, *, rfc_message_id: str = "", subject: str = "", recipient: str = "", since: str = ""
     ) -> EmailMessageDTO | None:
         target = self.incoming.sent_folder or "Sent"
-        client = self._imap()
+        client = None
         try:
+            client = self._imap()
             try:
                 self._select(client, target)
             except ProviderUnavailable:
@@ -1036,22 +1092,19 @@ class ImapSmtpProvider(BaseEmailProvider):
                     continue
                 return item
             return None
-        except imaplib.IMAP4.error as exc:
+        except (imaplib.IMAP4.error, OSError) as exc:
             raise ProviderUnavailable(f"imap sent lookup failed: {type(exc).__name__}") from exc
         finally:
-            try:
-                client.close()
-            except Exception:
-                pass
-            try:
-                client.logout()
-            except Exception:
-                pass
+            if client is not None:
+                with contextlib.suppress(OSError, imaplib.IMAP4.error):
+                    client.close()
+                with contextlib.suppress(OSError, imaplib.IMAP4.error):
+                    client.logout()
 
 
 def provider_capability(provider: EmailProvider) -> ProviderCapability:
     """Return a capability snapshot without leaking credentials."""
     try:
         return provider.capabilities()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return ProviderCapability(name=getattr(provider, "name", "unknown"))

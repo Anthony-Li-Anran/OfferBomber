@@ -1,214 +1,182 @@
-# OfferBomber
+# OfferBomber v1.0
 
-Local-first, general-purpose AI job-hunting agent. Any user can install it, define their own JobSearchProfile (any industry/role/region/language), discover and match real jobs, generate tailored resumes, prepare and (after human approval) submit applications, track recruitment replies, and get daily reports. Version 0.5.0rc1 — Phases 1–6 implemented and release-candidate hardened. No occupational, school, city or employer assumptions are hardcoded; all preferences live in user-owned configuration.
+**Local-First, All-in-One Domestic Job & Internship Screening, Batch Application, and Status Management System.**
 
-## Status
+OfferBomber v1.0 is built for students and job seekers targeting domestic full-time and internship roles (校园招聘 / 实习内推 / 社招直投). Instead of forcing heavy backend pipelines, extra LLM API keys, or Node.js build toolchains, OfferBomber pairs your existing AI host (**WorkBuddy / DeepSeek Harness / Codex / Claude Code**) with a fast, deterministic Python + SQLite engine and a built-in zero-build Web dashboard (`offerbomber ui`).
 
-| Capability | Status |
-|---|---|
-| Job discovery (Greenhouse / Lever / Ashby) | **Implemented & verified** |
-| Personal experience knowledge base (facts, provenance, versioning, FTS5) | **Implemented & verified** |
-| Intelligent resume planning (audit/skill/classification hardening in 3.2) | **Implemented & verified** |
-| Reactive Resume (clone → fill → PDF → validation) | **Implemented & live-verified with a real key** |
-| WorkBuddy model adapter | Adapter implemented; **not live-verified** (needs credentials) |
-| DeepSeek Harness model adapter | Adapter implemented; **not live-verified** (needs `dsh` runtime) |
-| Automatic job application sending | **Implemented** — durable pre-send records, idempotent replay, human approval required |
-| Email management / sync | **Implemented** — IMAP/SMTP, Gmail API optional, loopback protocol verified |
-| MCP Server (36 tools, stdio) | **Implemented & verified** at MCP protocol level; Phase 3.3 security hardened |
-| JobSearchProfile campaigns | **Implemented** — multiple per user, all fields optional, no hardcoded preferences |
-| Multi-source discovery | **Implemented** — ATS + official JSON-LD careers + user-configured search/community + CSV/JSON import |
-| Universal matching | **Implemented** — profile dimensions + confirmed facts, hard/soft constraints separated |
-| Applications & email | **Implemented** — drafts, human approval, idempotent submit; real send needs credentials |
-| Feedback / scheduler / reports | **Implemented** — inbox sync, classification, SQLite task queue, Markdown+JSON daily report |
-| MCP human approval (local CLI) | **Implemented** (`offerbomber mcp pending/preview/approve/reject`) |
-| Scheduler | **Implemented** — SQLite queue, bounded worker, crash recovery |
+---
 
-See `CAPABILITY_STATUS` for the authoritative, machine-readable status list.
+## Why OfferBomber v1.0?
 
-Host-orchestrated mode: WorkBuddy and DeepSeek Harness use their own models and call
-OfferBomber over MCP — no model API key needed. See `docs/MCP_INTEGRATION.md` and
-`src/offerbomber/integrations/mcp/server.py`. The server is verified at the real MCP
-protocol level (stdio handshake + tools/list + tools/call); WorkBuddy/dsh host-side
-integration still needs to be performed in the user's environment.
+- **Local-First & Zero Extra LLM API Key**: OfferBomber contains zero built-in LLM adapters or API key configs. Your AI host handles web search, raw post parsing, JD-vs-resume scoring, and personalized email drafting via `SKILL.md`, `--json` CLI, or stdio MCP.
+- **Zero Node.js Build Step**: `pip install -e .` installs everything—including a pure-Python FastAPI/Uvicorn Web dashboard (`HTML + vanilla ES6 JS + CSS`) served on `127.0.0.1`.
+- **Domestic Job & Internship All-in-One**:
+  - **Dual-Channel Ingestion**: Import from AI host web searches, CSV/JSON campus spreadsheets, or raw Nowcoder/Xiaohongshu/WeChat referral posts with Unicode/Chinese-safe deduplication.
+  - **Multi-Resume PDF Library**: Upload 1–N tailored PDF resumes (`PyMuPDF` text extraction) so the host matches each JD to the best resume.
+  - **Email Direct-Apply + Semi-Auto Portal Checklist**: Batch-draft personalized emails with evidence-verified recipients alongside a quick-copy Profile Card for online portals.
+- **Batch Human Confirmation & Anti-Duplicate Send**:
+  - MCP exposes **no** email-sending tool—hosts only write `DRAFT` records.
+  - Batch sending requires explicit human confirmation, blocks duplicate `(job_id, recipient_email)` sends (`uq_app_active_job_recipient`), enforces `daily_send_limit`, and paces SMTP deliveries with randomized `send_interval_seconds` jitter.
+- **Keyring / `0600` Credential Safety**: Mailbox authorization codes (`QQ`, `163`, `126`, `139`, `189`, `Outlook`, or custom IMAP/SMTP) are stored exclusively in the OS Keyring or a `0600`-protected credential file—never in `config.yaml`, SQLite, logs, or MCP output.
 
-### Mailbox setup
+---
 
-```bash
-offerbomber email setup          # choose a preset or enter custom IMAP/SMTP; code is requested once
-offerbomber email list           # never prints credentials
-offerbomber email doctor         # probes capabilities, reports failures honestly
-offerbomber email test --confirm-self  # optional real self-send, requires explicit flag
-offerbomber agent worker --cycles 1    # bounded local task execution
+## Architecture Overview
+
+```mermaid
+flowchart TB
+    subgraph Host["AI Host Layer (Zero Extra API Key)"]
+        H["WorkBuddy / DeepSeek Harness / Codex / Claude Code"]
+        S["SKILL.md (Universal Workflow)"]
+        M["Stdio MCP Server (10 Tools)"]
+    end
+
+    subgraph Interface["Local Interface Layer"]
+        CLI["Typer CLI (7 Groups, --json)"]
+        UI["Built-in Web Dashboard (offerbomber ui, 127.0.0.1)"]
+    end
+
+    subgraph Engine["Deterministic Python Engine"]
+        Resumes["Multi-PDF Resume Library (PyMuPDF)"]
+        Jobs["Job Store & Chinese-Safe Dedup"]
+        Apply["Batch Draft / Approval / Rate-Limited Send"]
+        Sync["Incremental IMAP Sync & Bilingual Classifier"]
+    end
+
+    subgraph Storage["Local Storage & Credentials"]
+        DB[("SQLite (8 Core Tables + Alembic)")]
+        Creds["OS Keyring / 0600 Credential File"]
+        Mail["IMAP / SMTP (QQ, 163, 126, 139, 189, Outlook, Custom)"]
+    end
+
+    H --> S
+    S --> CLI
+    H --> M
+    M --> Engine
+    CLI --> Engine
+    UI --> Engine
+    Engine --> DB
+    Apply --> Creds
+    Apply --> Mail
+    Sync --> Creds
+    Sync --> Mail
 ```
 
-The credentials are stored in the OS keyring by default. If no keyring is available,
-choose the `file` backend; the JSON file is written with `0600` permissions on POSIX.
-No authorization code or access token is ever written to `config.yaml` or the database.
+---
 
-For QQ / Foxmail: enable IMAP/SMTP in webmail → Account → Security, generate a 16-character authorization code (not the login password), then run `offerbomber email setup`, pick the `qq` preset (auto-detected from the address), and choose the keyring or protected file backend. For 163 / 126: enable IMAP/SMTP and generate an app password in webmail settings, then pick the `163` or `126` preset. Verify with `offerbomber email doctor`; if the provider rejects the code, the command reports a specific failure instead of claiming success. Outlook uses the OAUTHBEARER/XOAUTH2 protocol adapter, but the interactive OAuth login and token-refresh wizard is **not implemented**; a valid access token must currently be supplied by the user.
+## Quickstart
 
-### MCP security model (Phase 3.3)
-
-- **L0** read-only tools; **L1** controlled job discovery (configured sources only, no arbitrary URL); **L2** file writes / external service operations.
-- Fact access is user-scoped: a fact must exist, belong to the current user, be `CONFIRMED` and not deleted — one bad ID fails the whole request.
-- **Human approval is out-of-band.** A host model can never approve its own write. `prepare_*` returns a preview plus a token; a human reviews it and runs `offerbomber mcp approve <token>` in a local terminal. Only then can `generate_resume`/`export_pdf` proceed. `allow_write` is a secondary gate, not the human signal. MCP Elicitation is intentionally not used: the MCP spec forbids using it to request credentials and it is not a reliable authorization signal.
-- The approved plan is an immutable, SHA-256-bound snapshot. There is no `final_facts` override after approval; a changed fact version invalidates the approval.
-- Confirmations live in SQLite (token hash only, atomic single consumption, TTL, cross-process). Resume versions are user-scoped.
-
-`offerbomber model doctor` and `offerbomber resume generate` report the exact live status. Mock results are never presented as real model calls or real PDF generation.
-
-`offerbomber status` / `offerbomber doctor` print the authoritative capability list. Config keys that exist for later phases are labelled `[NOT IMPLEMENTED]` in `config.example.yaml` and are never reported as working.
-
-## Install
+Requires **Python 3.12+** (no Node.js, no Docker, no external database required).
 
 ```bash
+# 1. Create and activate a virtual environment (or conda env)
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
+
+# 2. Install OfferBomber (zero Node.js build step)
+pip install -e .
+
+# 3. Initialize config.yaml, .offerbomber/resumes/, and the 8-table SQLite DB
+offerbomber init
+
+# 4. Launch the local Web dashboard (binds 127.0.0.1:8765 and opens browser)
+offerbomber ui
+```
+
+For development and running tests:
+
+```bash
 pip install -e ".[dev]"
-offerbomber init                   # creates config.yaml AND upgrades the DB to head
+pytest -q
 ```
 
-## Commands
+---
 
-### Phase 1 — discovery
+## Built-in Web Dashboard (`offerbomber ui`) — 4 Views
 
-```bash
-offerbomber doctor
-offerbomber discover                # all configured boards
-offerbomber discover --limit 1
-offerbomber jobs list --limit 20
-offerbomber jobs stats
-```
+Running `offerbomber ui` starts a local FastAPI server strictly bound to `127.0.0.1` by default:
 
-### Phase 2 — profile and experience knowledge base
+1. **岗位筛选库 (Job Screening Library)**
+   - Import jobs via JSON, CSV, or pasted raw text.
+   - Filter by stage (`NEW` / all), channel (`email` / `portal` / `both`), city, minimum `match_score`, and keyword.
+   - Inspect host-written `match_score`, `match_reason`, and recommended PDF resume, then bulk-move selected rows to `SHORTLISTED` or `ARCHIVED`.
+2. **批量投递与审批台 (Batch Approval & Portal Checklist)**
+   - **Tab A — 邮件批量审批**: Preview recipient address + `recipient_evidence` badge, edit `recipient_email`/`subject`/`body` inline, switch attached PDF resume, resolve any `UNKNOWN_DELIVERY` items, and check rows for **「确认批量发送」** with live daily-quota and rate-limit progress.
+   - **Tab B — 网申半自动清单**: View `SHORTLISTED` portal jobs with one-click portal URL open, recommended resume path copy, **「标记已投递」**, and a sticky **网申快捷资料卡** (one-click copy for name, phone, email, school/major/degree/graduation year, links, and self-intro).
+3. **投递进度看板 (Status Kanban + Inbox Sync)**
+   - Track jobs across `SHORTLISTED` → `APPLIED` → `ASSESSMENT` → `INTERVIEW` → `OFFER` / `REJECTED` (plus `ARCHIVED` toggle) with full `status_events` timeline history.
+   - Click **「一键同步邮箱回信」** to fetch new replies incrementally via IMAP UID/UIDVALIDITY, auto-link high-confidence matches, and inspect uncertain/unmatched replies in **待人工确认回信区**.
+4. **个人中心 (Profile / Resumes / Email Settings)**
+   - Upload 1–N PDF resumes (`PyMuPDF` text preview, tags, default selection, delete).
+   - Edit personal job preferences and the portal quick-copy profile card.
+   - Configure domestic mailboxes with preset auto-detection (`qq`, `163`, `126`, `139`, `189`, `outlook`, `custom`), run `doctor` connectivity probes, and tune `daily_send_limit` / `send_interval_seconds`.
 
-```bash
-# 1. Extract candidates from a PDF (nothing is written as confirmed fact yet)
-offerbomber profile import examples/sample_resume.pdf
-offerbomber profile import examples/sample_resume.pdf --json
+---
 
-# 2. Confirm selected candidates (or all) into the knowledge base
-offerbomber profile confirm 1 --all
-offerbomber profile confirm 1 --fields display_name,contact --experiences 0,1
+## CLI Reference (7 Command Groups)
 
-# 3. Inspect and maintain
-offerbomber profile show
-offerbomber experience list --include-archived
-offerbomber experience show 1
-offerbomber experience add RESEARCH "Pretraining Research" --organization "AI Lab" \
-  --fact "Designed the data mixture" --tag PyTorch
-offerbomber experience edit 1 --title "Renamed" --note "after publication"
-offerbomber experience history 1
-offerbomber experience show-version 1 1
-offerbomber experience restore 1 1
-offerbomber experience archive 1
-offerbomber experience unarchive 1
+Every command supports `--config PATH` (defaults to `./config.yaml`), and data/action commands support `--json`:
 
-# 4. Atomic facts and verification
-offerbomber fact add 1 "我的论文投了 ICML" --category RESULT --confirm
-offerbomber fact verify 7
-offerbomber fact delete 7
-
-# 5. Retrieval and resume planning
-offerbomber search facts "机器学习 预训练" --skill PyTorch --direction ai_infra
-offerbomber search facts "distributed training" --skill PyTorch
-
-# 6. Phase 3 — model-driven JD-to-resume pipeline (uses configured ModelProvider)
-offerbomber model doctor                       # shows mock vs real, live-verified status
-offerbomber model test                         # structured-output smoke test
-offerbomber jobs analyze --job-id 42           # structured JobRequirements with JD evidence
-offerbomber search rerank "pytorch" --job-id 42
-offerbomber resume plan "pytorch" --job-id 42 --pages 1
-offerbomber resume generate --job-id 42 --source-resume-id <your-rxresume-id>
-offerbomber resume validate --file output/resumes/resume_42_x.pdf --name "Jane Doe"
-offerbomber resume versions --job-id 42
-offerbomber resume show --id 1
-```
-
-Every command accepts `--config PATH`. See `examples/README.md` for an end-to-end walkthrough using a generated sample PDF and an isolated demo database.
-
-## Design principles
-
-- **Truth source:** the experience database is authoritative. Models may only organize or rewrite confirmed facts; they may not invent experience, grades, companies or metrics.
-- **Three-level verification:** `unit test` ≠ `mock end-to-end` ≠ `real host model / real Reactive Resume call`. Only a real credential-backed call sets `real_live_verified`; mock output is always labelled.
-- **Explicit IDs:** retrieval results and ResumePlan items carry concrete `Experience ID` and `Fact ID`, plus source type, locator and PDF SHA-256.
-- **Immutable history:** each experience change stores an immutable JSON snapshot. Restoring creates a new version; already-generated `resume_versions` snapshots are never modified.
-- **Confirmed-only planning:** `ResumePlan` excludes `UNVERIFIED` facts. A statement like "我的论文投了 ICML" stays verbatim and never becomes "ICML Accepted Paper".
-- **Bounded parsing:** `DeterministicResumeParser` stays as fallback. `profile import --parser model` uses a ModelProvider, but every candidate still requires human confirmation and quantitative/acceptance claims are checked against source text before entering candidates.
-- **Host model access:** a host calling OfferBomber over MCP does not grant OfferBomber the right to call the host model in reverse. Real access uses dedicated adapters (WorkBuddy cloud tasks + ACP, DeepSeek Harness headless CLI) with explicit credentials — never internal account secrets.
-
-## Model providers (verified interfaces, 2026-11-19)
-
-| Provider | Interface | Live status |
+| Group | Subcommands | Description |
 |---|---|---|
-| `mock` | deterministic offline | test/demo only, never real |
-| `workbuddy` | `POST/GET /openapi/v2/tasks` + ACP SSE/JSON-RPC (`open.workbuddy.cn/docs/openapi`); no OpenAI-compatible endpoint | adapter implemented, **not live-verified** (needs `OFFERBOMBER_WORKBUDDY_TOKEN`) |
-| `deepseek_harness` | `dsh --profile headless [--json] [--session-id]` (`deepseek-ai/deepseek-harness` official CLI help) | adapter implemented, **not live-verified** (needs `dsh` on PATH) |
-| `openai_compatible` | generic `/chat/completions` for user-supplied endpoint | **live-verified** with a real DeepSeek key (2026-11-20): real structured `JOB_ANALYSIS` output passed Pydantic validation and analyzer invariants; off by default |
+| `offerbomber init` | *(top-level)* | Create `config.yaml`, initialize `.offerbomber/`, run Alembic `upgrade head`, and seed default settings. |
+| `offerbomber ui` | *(top-level)* | Start the local zero-Node.js Web UI (`--host 127.0.0.1`, `--port 8765`, `--no-browser`). |
+| `offerbomber resume` | `add`, `list`, `show`, `delete` | Upload PDF resumes (with PyMuPDF text extraction & SHA-256 dedup), manage tags/default. |
+| `offerbomber jobs` | `import`, `list`, `show`, `score`, `stage` | Import JSON/CSV/text jobs, Chinese-safe dedup, inspect details, write match scores, transition stages. |
+| `offerbomber apply` | `draft`, `list`, `send`, `mark-portal` | Create/inspect `DRAFT` applications, confirm & rate-limit send (`--yes`), or mark portal applications done. |
+| `offerbomber email` | `setup`, `list`, `doctor`, `sync`, `disconnect` | Guided mailbox setup (Keyring / `0600` file), live IMAP/SMTP diagnostics, incremental sync, disconnect. |
+| `offerbomber mcp` | `serve` | Run the 10-tool stdio MCP server (`OFFERBOMBER_MCP_CONFIG`). |
 
-Task types: `RESUME_EXTRACTION`, `JOB_ANALYSIS`, `EXPERIENCE_RERANKING`, `RESUME_PLANNING`, `RESUME_REWRITING`, `FACT_CONSISTENCY_CHECK`. All calls are async, Pydantic-validated, timed out, cancellable, classified, bounded-retry and logged; failures fall back safely.
+---
 
-## Reactive Resume (verified interface, 2026-11-19)
+## MCP Server (10 Tools, `stdio`)
 
-Adapter uses the official `/api/openapi` REST API with `x-api-key` auth: list/get resumes, `POST /resumes/{id}/copies` (clone; the primary resume is **never** edited), update content while preserving metadata/design/template, `GET /resumes/{id}/pdf`, PyMuPDF validation. No key → explicit failure, no fake PDF. Rate limits and errors (`code` field, 429) are handled. `health_check` now verifies the key with an authenticated `GET /resumes` (distinguishes unavailable / auth failure / rate limit / transport / ok) and honours a custom `OFFERBOMBER_RXRESUME_URL`.
+Start via `offerbomber mcp serve` (or `python -m offerbomber.integrations.mcp.server`):
 
-**Live status:** the full clone → fill → export → validate loop was verified against the real service with a real key (2026-11-20): a PDF was produced and passed all automated checks. Model-layer planning in that run used the deterministic provider (no host-model credentials were available); it is not a real model call.
+1. `get_profile_and_resumes` — Fetch `user_profile` and PDF resumes (metadata + extracted text).
+2. `import_jobs` — Import structured job dicts, local JSON/CSV files, or raw text with Chinese-safe dedup.
+3. `list_jobs` — Filter & paginate jobs by stage, channel, location, min score, or keyword.
+4. `update_job_matches` — Persist `match_score`, `match_reason`, and `recommended_resume_id`.
+5. `update_job_stage` — Batch transition jobs between stages and record `status_events`.
+6. `create_application_drafts` — Create/update `DRAFT` emails with `recipient_evidence` & anti-duplicate checks.
+7. `list_applications` — List `DRAFT`, `APPROVED`, `SENT`, `FAILED`, `UNKNOWN_DELIVERY`, and `APPLIED_MANUAL` records.
+8. `sync_inbox` — Run incremental IMAP sync + bilingual reply classification; returns `human_queue` for uncertain items.
+9. `resolve_email_review` — Confirm a manual email-to-job match (with optional stage transition) or ignore it.
+10. `get_dashboard_summary` — Return stage counts, channel breakdown, daily send quota, and pending action counts.
 
-## Data sources (verified 2026-11-19)
+---
 
-| Source | Endpoint | Auth | Verified result |
-|---|---|---|---|
-| Greenhouse | `GET boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true` | none | 781 jobs (token `stripe`) |
-| Lever | `GET api.lever.co/v0/postings/{token}?mode=json` | none | 10 jobs (token `leverdemo`) |
-| Ashby | `GET api.ashbyhq.com/posting-api/job-board/{token}?includeCompensation=true` | none | 81 jobs (token `ashby`) |
+## Mailbox Setup & Credential Safety
 
-Field names come from official docs. Lever's public list has no `createdAt`; Ashby has no job `id` — neither is fabricated.
+- Run `offerbomber email setup` in your terminal or configure it in `offerbomber ui` → **个人中心**.
+- **Presets included**: QQ / Foxmail (`qq`), NetEase 163 (`163`), NetEase 126 (`126`), China Mobile 139 (`139`), China Telecom 189 (`189`), Outlook/Hotmail (`outlook`), and custom IMAP/SMTP (`custom`).
+- For QQ / 163 / 126 / 139 / 189: enable IMAP/SMTP in webmail settings and generate a **client authorization code (授权码)**—do not use your login password, and **never** paste authorization codes into AI chat.
+- Credentials are written only to the OS Keyring (or a `0600` local file when `--backend file` or keyring is unavailable). `config.yaml` and SQLite store zero secrets.
 
-## Dedup and resilience
+---
 
-1. Same platform + external ID; 2. same canonical URL; 3. same company/title/location with description similarity ≥ 0.88.
-`normalize_key` is Unicode-safe: NFKC, casefold, punctuation→separator, CJK characters preserved, whitespace inside CJK runs collapsed. Distinct Chinese company or job names are not merged.
+## Database Schema (8 Core Tables)
 
-A malformed response, a bad record or a failed DB write in one source is isolated (SAVEPOINT per record, commit per source) and logged; `sources_partial`, `record_errors` and `fully_succeeded` prevent a partial run from being reported as a full success.
+Managed cleanly by Alembic (`src/offerbomber/migrations/versions/0001_v1_initial_schema.py`):
 
-## Retrieval
+1. `user_profile` — Personal preferences & portal quick-copy profile card.
+2. `resumes` — Uploaded PDF resumes, SHA-256 dedup, extracted text, tags, default flag.
+3. `jobs` — Deduplicated postings (`NEW`, `SHORTLISTED`, `APPLIED`, `ASSESSMENT`, `INTERVIEW`, `OFFER`, `REJECTED`, `ARCHIVED`).
+4. `applications` — Email drafts/deliveries and manual portal records, guarded by partial unique index `uq_app_active_job_recipient` on `(job_id, lower(recipient_email))` for active/sent email applications.
+5. `email_accounts` — IMAP/SMTP connection metadata + UID/UIDVALIDITY sync cursor (`credential_ref` only, zero secrets).
+6. `email_messages` — Synced replies, bilingual classification, confidence, and human review status.
+7. `status_events` — Full audit timeline of stage transitions.
+8. `app_settings` — Runtime defaults (`daily_send_limit`, `send_interval_seconds`).
 
-Structured skill tags + SQLite FTS5 BM25 + deterministic keyword scoring. Because SQLite's default tokenizer does not segment Chinese, CJK runs and their bigrams are indexed in a separate column, with a LIKE-style token fallback. A `Reranker` protocol is reserved for future semantic models; no vector database is used yet.
+---
 
-## Database
+## Documentation
 
-Alembic owns the schema:
-
-```bash
-alembic upgrade head
-alembic current
-```
-
-The full 25-table task-book schema plus `resume_imports` and the FTS5 virtual table. Phase 1 writes discovery tables; Phase 2 writes profile/education/experience/fact/source/version/import tables. Default DB: `.offerbomber/offerbomber.db` (gitignored).
-
-## Tests
-
-```bash
-PYTHONPATH=src pytest tests/ -q        # 207 passed, 1 skipped (verified 2026-11-27, 0.5.0rc1)
-# The single skip is the real-Gmail integration test, enabled only with explicit
-# user authorization (OFFERBOMBER_LIVE_GMAIL_TEST=1). No mock is counted as real.
-```
-
-The authoritative test count is the number reported by an actual `pytest -q` run, never a count of test functions. See `.github/workflows/ci.yml` — CI runs the same suite on Python 3.12 with no real credentials.
-
-Coverage includes Chinese dedup, malformed source isolation, single-record isolation, PDF extraction, duplicate PDF import, full experience creation, fact addition, version history, archive/restore, Chinese and English retrieval, requirement ranking, unconfirmed-fact exclusion, snapshot immutability, restart persistence, a fresh Alembic upgrade, FTS/revision consistency and atomic rollback on index failure (Phase 3 Part A), all model failure classes and safety guards, model parsing truthfulness, JD evidence separation, reranking ID validation, smart-planning budget/provenance, Reactive Resume mapping/validation/mock-HTTP flow, four end-to-end scenarios (ML job, quant job, submission-not-accepted, service failure), and the Phase 3.2 hardening suite (`test_phase32_hardening.py`): FactAudit/body/snapshot text identity on rejected rewrites, untrusted-skill rejection, research-vs-publication classification, publication-status preservation, target-position resolution, and authenticated health-check codes (ok/401/429/503/timeout/no-key).
-
-## Known limitations
-
-- Scanned-PDF OCR is not available; the model parser explicitly reports unusable text instead of pretending success. Complex two-column reading order needs manual review.
-- `official_careers` is implemented for configured career URLs. `search_engine`, `xiaohongshu_public` and `auto_expand_companies` still require the user's configured provider and are not enabled without it.
-- WorkBuddy and DeepSeek Harness adapters are implemented against documented interfaces but **not live-verified** (no credentials/runtime here). The optional `openai_compatible` adapter was live-verified with a real DeepSeek key (2026-11-20) for structured JD analysis; it is off by default. Without any configured real provider, `auto` uses Mock and says so.
-- Reactive Resume generation requires a real API key and a source resume id; automated PDF checks cannot certify visual layout — human preview is required.
-- Email sending, applications, reports and scheduling ARE implemented locally. Gmail is only an optional provider; QQ, 163, 126, Outlook, 139, 189 and custom IMAP/SMTP accounts are configured with `offerbomber email setup` and stored in the OS keyring (or an explicit protected local file). Credentials are never written to config, SQLite or MCP output; real sends still require human approval. The MCP server is implemented (36 tools, stdio transport).
-- Recruitment email classification, thread association and event extraction are implemented. Low-confidence or unassociated messages enter the human-review queue instead of changing application state.
-- AUTO mode is off by default. A background worker sends only when a valid, revocable, scope-limited `AutomationGrant` exists; MANUAL mode still honours an explicit human-approved token and a global pause never cancels that single approved action. A 1000-message backlog, a failure in the middle of a batch, UIDVALIDITY changes, duplicate sync and user/account isolation are covered by loopback protocol tests.
-- No real external mailbox, real recipient, Microsoft Graph login or host MCP session was used in this release candidate; those remain unverified and are never reported as passing.
+- [`SKILL.md`](SKILL.md) — Universal AI host skill instructions (WorkBuddy / DeepSeek Harness / Codex / Claude Code).
+- [`docs/HOST_SETUP.md`](docs/HOST_SETUP.md) — Step-by-step host configuration (`mcpServers` JSON/YAML/CLI) & full end-to-end textual walkthroughs.
+- [`docs/V1_PRD_AND_ARCHITECTURE.md`](docs/V1_PRD_AND_ARCHITECTURE.md) — Full product requirements and v1.0 architecture specification.
+- [`config.example.yaml`](config.example.yaml) — Minimal v1.0 configuration template.
 
 ## License
 
-Apache License 2.0 (`LICENSE`), consistent with `pyproject.toml`.
+Apache License 2.0 (`LICENSE`).

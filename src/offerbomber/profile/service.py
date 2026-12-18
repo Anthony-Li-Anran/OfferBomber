@@ -1,568 +1,356 @@
-"""Personal experience knowledge base operations.
-
-The database is the source of truth. Every write that changes an experience
-creates an immutable version snapshot; future resume generation can only read
-facts whose verification_status is CONFIRMED.
-"""
+"""Personal profile quick-copy card and 1-N PDF resume library service."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from ..storage.fts import index_fact, reindex_experience
-from ..storage.models import (
-    Education,
-    Experience,
-    ExperienceFact,
-    ExperienceSource,
-    ExperienceVersion,
-    Profile,
+from offerbomber.profile.pdf import PDFDocument, PDFTextExtractor, PyMuPDFExtractor
+from offerbomber.storage.models import Resume, UserProfile
+
+_STR_PROFILE_FIELDS = (
+    "name",
+    "phone",
+    "email",
+    "school",
+    "major",
+    "degree",
+    "graduation_year",
+    "self_intro",
 )
 
-EXPERIENCE_TYPES = {
-    "WORK", "INTERNSHIP", "RESEARCH", "PROJECT", "PAPER",
-    "COMPETITION", "AWARD", "OPEN_SOURCE", "CUSTOM",
-}
-# Every operation that changes indexed content must go through one of these
-# helpers. Never commit inside an index helper — the caller owns the transaction.
-def _sync_fact(session: Session, fact: ExperienceFact) -> None:
-    """Index or un-index a fact according to its current state. No commit."""
-    index_fact(session, fact)
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
-EXPERIENCE_FIELDS = {
-    "type", "title", "organization", "location", "start_date", "end_date",
-    "status", "description", "tags",
-}
-CONFIRMED = "CONFIRMED"
-UNVERIFIED = "UNVERIFIED"
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
 
 
-def utcnow() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+def _parse_str_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    return [str(item).strip() for item in parsed if str(item).strip()]
+            except ValueError:
+                pass
+        return [part.strip() for part in re.split(r"[,，\n]", stripped) if part.strip()]
+    if isinstance(raw, (list, tuple, set)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    return []
 
 
-def _dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+def _parse_links(raw: Any) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return {}
+        try:
+            parsed = json.loads(stripped)
+        except ValueError as exc:
+            raise ValueError("links must be a JSON object") from exc
+        raw = parsed
+    if not isinstance(raw, Mapping):
+        raise ValueError("links must be a mapping")  # noqa: TRY004
+    return {
+        str(k).strip(): str(v).strip()
+        for k, v in raw.items()
+        if str(k).strip() and v is not None
+    }
 
 
-class ProfileKnowledgeBase:
-    def __init__(self, sessions: sessionmaker[Session], user_id: str = "default") -> None:
+def sanitize_filename(file_name: str) -> str:
+    normalized = (file_name or "").replace("\\", "/")
+    name = Path(normalized).name.strip()
+    if not name or name in {".", ".."}:
+        return "resume.pdf"
+    return name
+
+
+class ProfileService:
+    """Manage singleton local user profile and 1-N PDF resume library."""
+
+    def __init__(
+        self,
+        sessions: sessionmaker[Session],
+        *,
+        resumes_dir: str | Path | None = None,
+        extractor: PDFTextExtractor | None = None,
+    ) -> None:
         self.sessions = sessions
-        self.user_id = user_id
+        self.resumes_dir = Path(resumes_dir) if resumes_dir is not None else None
+        self.extractor: PDFTextExtractor = extractor or PyMuPDFExtractor()
 
-    # -- profile ---------------------------------------------------------
-    def get_or_create_profile(self, session: Session) -> Profile:
-        profile = session.execute(
-            select(Profile).where(Profile.user_id == self.user_id)
-        ).scalar_one_or_none()
-        if profile is None:
-            now = utcnow()
-            profile = Profile(user_id=self.user_id, created_at=now, updated_at=now)
-            session.add(profile)
+    # ---------------- user profile ----------------
+
+    def _get_or_create_profile(self, session: Session) -> UserProfile:
+        row = session.get(UserProfile, 1)
+        if row is None:
+            row = session.execute(select(UserProfile).order_by(UserProfile.id).limit(1)).scalar_one_or_none()
+        if row is None:
+            row = UserProfile(id=1, updated_at=_now())
+            session.add(row)
             session.flush()
-        return profile
+        return row
 
-    def upsert_profile(self, fields: Mapping[str, Any]) -> dict:
+    @staticmethod
+    def _profile_dict(row: UserProfile) -> dict[str, Any]:
+        try:
+            roles = _parse_str_list(row.target_roles)
+        except ValueError:
+            roles = []
+        try:
+            cities = _parse_str_list(row.target_cities)
+        except ValueError:
+            cities = []
+        try:
+            links = _parse_links(row.links)
+        except ValueError:
+            links = {}
+        return {
+            "id": row.id,
+            "name": row.name,
+            "phone": row.phone,
+            "email": row.email,
+            "school": row.school,
+            "major": row.major,
+            "degree": row.degree,
+            "graduation_year": row.graduation_year,
+            "target_roles": roles,
+            "target_cities": cities,
+            "self_intro": row.self_intro,
+            "links": links,
+            "updated_at": row.updated_at.isoformat() if row.updated_at else "",
+        }
+
+    def get_profile(self) -> dict[str, Any]:
         with self.sessions() as session:
-            profile = self.get_or_create_profile(session)
-            for key in ("display_name", "contact", "summary", "target_position", "job_search_status"):
-                if key in fields and fields[key] is not None:
-                    setattr(profile, key, fields[key])
-            if fields.get("target_locations") is not None:
-                profile.target_locations = _dumps(fields["target_locations"])
-            if fields.get("job_preferences") is not None:
-                profile.job_preferences = _dumps(fields["job_preferences"])
-            profile.updated_at = utcnow()
+            row = self._get_or_create_profile(session)
             session.commit()
-            return self._profile_dict(profile)
+            return self._profile_dict(row)
 
-    def show(self) -> dict:
+    def update_profile(self, data: Mapping[str, Any]) -> dict[str, Any]:
         with self.sessions() as session:
-            profile = session.execute(
-                select(Profile).where(Profile.user_id == self.user_id)
-            ).scalar_one_or_none()
-            if profile is None:
-                return {"user_id": self.user_id, "profile": None, "educations": [], "experiences": []}
-            educations = session.execute(
-                select(Education).where(Education.profile_id == profile.id)
-            ).scalars().all()
-            experiences = session.execute(
-                select(Experience)
-                .where(Experience.user_id == self.user_id)
-                .order_by(Experience.id)
-            ).scalars().all()
-            return {
-                "user_id": self.user_id,
-                "profile": self._profile_dict(profile),
-                "educations": [self._education_dict(e) for e in educations],
-                "experiences": [self._experience_dict(e) for e in experiences],
-            }
+            row = self._get_or_create_profile(session)
+            for field in _STR_PROFILE_FIELDS:
+                if field in data and data[field] is not None:
+                    setattr(row, field, str(data[field]))
+            if "target_roles" in data and data["target_roles"] is not None:
+                row.target_roles = _json_dumps(_parse_str_list(data["target_roles"]))
+            if "target_cities" in data and data["target_cities"] is not None:
+                row.target_cities = _json_dumps(_parse_str_list(data["target_cities"]))
+            if "links" in data and data["links"] is not None:
+                row.links = _json_dumps(_parse_links(data["links"]))
+            row.updated_at = _now()
+            session.commit()
+            session.refresh(row)
+            return self._profile_dict(row)
+
+    # ---------------- resume library ----------------
 
     @staticmethod
-    def _profile_dict(profile: Profile) -> dict:
+    def _resume_dict(row: Resume) -> dict[str, Any]:
+        tags = _parse_str_list(row.tags)
+        extractable = len((row.extracted_text or "").strip()) >= PyMuPDFExtractor.min_chars_per_page
         return {
-            "id": profile.id,
-            "user_id": profile.user_id,
-            "display_name": profile.display_name,
-            "contact": profile.contact,
-            "summary": profile.summary,
-            "target_position": profile.target_position,
-            "target_locations": profile.target_locations,
-            "job_search_status": profile.job_search_status,
+            "id": row.id,
+            "label": row.label,
+            "file_name": row.file_name,
+            "file_path": row.file_path,
+            "file_sha256": row.file_sha256,
+            "extracted_text": row.extracted_text,
+            "extractable": extractable,
+            "tags": tags,
+            "is_default": bool(row.is_default),
+            "created_at": row.created_at.isoformat() if row.created_at else "",
         }
 
-    @staticmethod
-    def _education_dict(education: Education) -> dict:
-        return {
-            "id": education.id,
-            "school": education.school,
-            "degree": education.degree,
-            "major": education.major,
-            "start_date": education.start_date,
-            "end_date": education.end_date,
-            "description": education.description,
-            "source_id": education.source_id,
-        }
-
-    @staticmethod
-    def _experience_dict(experience: Experience) -> dict:
-        return {
-            "id": experience.id,
-            "type": experience.type,
-            "title": experience.title,
-            "organization": experience.organization,
-            "location": experience.location,
-            "start_date": experience.start_date,
-            "end_date": experience.end_date,
-            "status": experience.status,
-            "description": experience.description,
-            "tags": experience.tags,
-            "source_id": experience.source_id,
-            "current_version": experience.current_version,
-            "archived_at": experience.archived_at.isoformat() if experience.archived_at else None,
-        }
-
-    @staticmethod
-    def _fact_dict(fact: ExperienceFact) -> dict:
-        return {
-            "id": fact.id,
-            "experience_id": fact.experience_id,
-            "content": fact.content,
-            "category": fact.category,
-            "skills": fact.skills,
-            "source_id": fact.source_id,
-            "source_locator": fact.source_locator,
-            "verification_status": fact.verification_status,
-            "confidence": fact.confidence,
-            "version": fact.version,
-            "is_deleted": fact.is_deleted,
-        }
-
-    # -- sources and snapshots -------------------------------------------
-    @staticmethod
-    def create_source(
-        session: Session,
-        *,
-        source_type: str = "manual",
-        locator: str | None = None,
-        evidence: str | None = None,
-        file_name: str | None = None,
-        file_sha256: str | None = None,
-        metadata: Mapping[str, Any] | None = None,
-        user_id: str = "default",
-    ) -> ExperienceSource:
-        now = utcnow()
-        source = ExperienceSource(
-            user_id=user_id,
-            source_type=source_type,
-            locator=locator,
-            evidence=evidence,
-            file_name=file_name,
-            file_sha256=file_sha256,
-            metadata_json=_dumps(dict(metadata)) if metadata else None,
-            created_at=now,
-            updated_at=now,
-        )
-        session.add(source)
-        session.flush()
-        return source
-
-    def snapshot(self, session: Session, experience: Experience, event: str, note: str | None) -> ExperienceVersion:
-        facts = session.execute(
-            select(ExperienceFact)
-            .where(ExperienceFact.experience_id == experience.id)
-            .order_by(ExperienceFact.id)
-        ).scalars().all()
-        payload = {
-            "experience": self._experience_dict(experience),
-            "facts": [self._fact_dict(fact) for fact in facts],
-        }
-        now = utcnow()
-        version = ExperienceVersion(
-            experience_id=experience.id,
-            version=experience.current_version,
-            event_type=event,
-            snapshot=_dumps(payload),
-            change_note=note,
-            created_at=now,
-            updated_at=now,
-        )
-        session.add(version)
-        session.flush()
-        return version
-
-    # -- experience CRUD --------------------------------------------------
-    def add_experience(
+    def add_resume(
         self,
-        data: Mapping[str, Any],
+        file_path_or_bytes: str | Path | bytes,
         *,
-        facts: list[Mapping[str, Any]] | None = None,
-        source: Mapping[str, Any] | None = None,
-        confirm_facts: bool = False,
-    ) -> int:
-        exp_type = str(data.get("type", "CUSTOM")).upper()
-        if exp_type not in EXPERIENCE_TYPES:
-            raise ValueError(f"unsupported experience type: {exp_type}")
-        title = str(data.get("title") or "").strip()
-        if not title:
-            raise ValueError("experience title is required")
-        with self.sessions() as session:
-            profile = self.get_or_create_profile(session)
-            source_row = None
-            if source:
-                source_row = self.create_source(session, user_id=self.user_id, **dict(source))
-            now = utcnow()
-            experience = Experience(
-                user_id=self.user_id,
-                profile_id=profile.id,
-                type=exp_type,
-                title=title,
-                organization=data.get("organization"),
-                location=data.get("location"),
-                start_date=data.get("start_date"),
-                end_date=data.get("end_date"),
-                status=str(data.get("status") or "ACTIVE").upper(),
-                description=data.get("description"),
-                tags=_dumps(data["tags"]) if isinstance(data.get("tags"), list) else data.get("tags"),
-                source_id=source_row.id if source_row else None,
-                current_version=1,
-                created_at=now,
-                updated_at=now,
-            )
-            session.add(experience)
-            session.flush()
-            fact_rows: list[ExperienceFact] = []
-            for fact in facts or []:
-                content = str(fact.get("content") or "").strip()
-                if not content:
-                    continue
-                fact_source = source_row
-                if fact.get("source"):
-                    fact_source = self.create_source(
-                        session, user_id=self.user_id, **dict(fact["source"])
-                    )
-                elif fact_source is None:
-                    # Manual input is itself a traceable provenance record.
-                    fact_source = self.create_source(
-                        session,
-                        user_id=self.user_id,
-                        source_type="user_confirmed" if confirm_facts else "manual",
-                        evidence="manual input via experience add",
-                    )
-                fact_source_id = fact_source.id if fact_source else None
-                row = ExperienceFact(
-                    experience_id=experience.id,
-                    content=content,
-                    category=fact.get("category") or exp_type,
-                    skills=_dumps(fact["skills"]) if isinstance(fact.get("skills"), list) else fact.get("skills"),
-                    source_id=fact_source_id,
-                    source_locator=fact.get("locator"),
-                    verification_status=CONFIRMED if confirm_facts else UNVERIFIED,
-                    confidence=float(fact.get("confidence") or 0.0),
-                    confirmed_at=now if confirm_facts else None,
-                    version=1,
-                    created_at=now,
-                    updated_at=now,
-                )
-                session.add(row)
-                session.flush()
-                fact_rows.append(row)
-            self.snapshot(session, experience, "CREATE", "experience created")
-            for row in fact_rows:
-                _sync_fact(session, row)
-            session.commit()  # fact rows + index rows commit atomically
-            return experience.id
+        file_name: str = "",
+        label: str = "",
+        tags: list[str] | str | None = None,
+        is_default: bool = False,
+        storage_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        source_path: Path | None = None
+        if isinstance(file_path_or_bytes, (bytes, bytearray)):
+            raw = bytes(file_path_or_bytes)
+            raw_name = file_name or "resume.pdf"
+        else:
+            source_path = Path(file_path_or_bytes)
+            if not source_path.is_file():
+                raise FileNotFoundError(f"PDF not found: {source_path}")
+            raw = source_path.read_bytes()
+            raw_name = file_name or source_path.name
 
-    def list_experiences(self, *, include_archived: bool = False) -> list[dict]:
-        with self.sessions() as session:
-            stmt = select(Experience).where(Experience.user_id == self.user_id)
-            if not include_archived:
-                stmt = stmt.where(Experience.status != "ARCHIVED")
-            rows = session.execute(stmt.order_by(Experience.id)).scalars().all()
-            return [self._experience_dict(row) for row in rows]
+        if not raw.startswith(b"%PDF-"):
+            raise ValueError("invalid PDF file: missing %PDF- header")
 
-    def detail(self, experience_id: int) -> dict:
-        with self.sessions() as session:
-            experience = self._get_experience(session, experience_id)
-            facts = session.execute(
-                select(ExperienceFact)
-                .where(
-                    ExperienceFact.experience_id == experience_id,
-                    ExperienceFact.is_deleted.is_(False),
-                )
-                .order_by(ExperienceFact.id)
-            ).scalars().all()
-            result = self._experience_dict(experience)
-            result["facts"] = [self._fact_dict(fact) for fact in facts]
-            return result
+        safe_name = sanitize_filename(raw_name)
+        file_sha256 = hashlib.sha256(raw).hexdigest()
 
-    def _get_experience(self, session: Session, experience_id: int) -> Experience:
-        experience = session.get(Experience, experience_id)
-        if experience is None or experience.user_id != self.user_id:
-            raise LookupError(f"experience not found: {experience_id}")
-        return experience
-
-    def update(self, experience_id: int, changes: Mapping[str, Any], note: str | None = None) -> dict:
-        updates = {k: v for k, v in changes.items() if k in EXPERIENCE_FIELDS and v is not None}
-        if not updates:
-            raise ValueError("no updatable fields provided")
-        if "type" in updates:
-            exp_type = str(updates["type"]).upper()
-            if exp_type not in EXPERIENCE_TYPES:
-                raise ValueError(f"unsupported experience type: {exp_type}")
-            updates["type"] = exp_type
-        if isinstance(updates.get("tags"), list):
-            updates["tags"] = _dumps(updates["tags"])
         with self.sessions() as session:
-            experience = self._get_experience(session, experience_id)
-            for key, value in updates.items():
-                setattr(experience, key, value)
-            experience.current_version += 1
-            experience.updated_at = utcnow()
-            self.snapshot(session, experience, "UPDATE", note)
-            # The index embeds experience title and description; any edit to
-            # them must reindex every fact of this experience in this transaction.
-            reindex_experience(session, experience_id)
-            session.commit()
-            return self._experience_dict(experience)
-
-    def history(self, experience_id: int) -> list[dict]:
-        with self.sessions() as session:
-            self._get_experience(session, experience_id)
-            versions = session.execute(
-                select(ExperienceVersion)
-                .where(ExperienceVersion.experience_id == experience_id)
-                .order_by(ExperienceVersion.version)
-            ).scalars().all()
-            return [
-                {
-                    "version": v.version,
-                    "event_type": v.event_type,
-                    "change_note": v.change_note,
-                    "created_at": v.created_at.isoformat() if v.created_at else None,
+            existing = session.execute(
+                select(Resume).where(Resume.file_sha256 == file_sha256)
+            ).scalar_one_or_none()
+            if existing is not None:
+                existing_dict = self._resume_dict(existing)
+                return {
+                    "duplicate": True,
+                    "extractable": existing_dict["extractable"],
+                    "resume": existing_dict,
                 }
-                for v in versions
-            ]
 
-    def show_version(self, experience_id: int, version: int) -> dict:
+        target_dir = Path(storage_dir) if storage_dir is not None else self.resumes_dir
+        if target_dir is not None:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            dest = target_dir / f"{file_sha256[:12]}_{safe_name}"
+            dest.write_bytes(raw)
+            stored_path = dest
+        elif source_path is not None:
+            stored_path = source_path
+        else:
+            raise ValueError("storage_dir or resumes_dir is required when uploading bytes")
+
+        try:
+            doc: PDFDocument = self.extractor.extract(stored_path)
+        except Exception as exc:
+            if target_dir is not None:
+                stored_path.unlink(missing_ok=True)
+            raise ValueError(f"invalid or unreadable PDF: {exc}") from exc
+
+        parsed_tags = _parse_str_list(tags)
+        effective_label = label.strip() or Path(safe_name).stem
+
         with self.sessions() as session:
-            self._get_experience(session, experience_id)
-            row = session.execute(
-                select(ExperienceVersion).where(
-                    ExperienceVersion.experience_id == experience_id,
-                    ExperienceVersion.version == version,
-                )
+            # Re-check SHA-256 inside the write transaction in case of concurrent adds.
+            existing = session.execute(
+                select(Resume).where(Resume.file_sha256 == file_sha256)
             ).scalar_one_or_none()
-            if row is None:
-                raise LookupError(f"version {version} not found for experience {experience_id}")
-            return json.loads(row.snapshot)
+            if existing is not None:
+                existing_dict = self._resume_dict(existing)
+                return {
+                    "duplicate": True,
+                    "extractable": existing_dict["extractable"],
+                    "resume": existing_dict,
+                }
 
-    def restore(self, experience_id: int, version: int) -> dict:
-        """Restore an experience to an older immutable snapshot.
+            has_any = session.execute(select(Resume.id).limit(1)).scalar_one_or_none() is not None
+            make_default = bool(is_default or not has_any)
+            if make_default:
+                session.execute(update(Resume).values(is_default=False))
 
-        Invariants (Part A3):
-        - Fact IDs stay stable: a fact present in the snapshot is updated in
-          place, never re-created with a new ID.
-        - Fact versions never regress: restoring content bumps the version
-          monotonically instead of writing the old snapshot number back.
-        - Confirmation is monotonic: a fact that is currently CONFIRMED cannot
-          be downgraded to UNVERIFIED by restoring an older snapshot.
-        - Archival status is lifecycle state, not content: it is preserved
-          across a content restore.
-        - Historical snapshots are immutable: we only append a new RESTORE
-          version; previously stored snapshots are never modified.
-        - FTS index is rebuilt for the experience inside the same transaction.
-        """
-        with self.sessions() as session:
-            experience = self._get_experience(session, experience_id)
-            row = session.execute(
-                select(ExperienceVersion).where(
-                    ExperienceVersion.experience_id == experience_id,
-                    ExperienceVersion.version == version,
-                )
-            ).scalar_one_or_none()
-            if row is None:
-                raise LookupError(f"version {version} not found for experience {experience_id}")
-            payload = json.loads(row.snapshot)
-            saved = payload["experience"]
-
-            # status/archived_at are lifecycle fields: do not restore them.
-            for field in EXPERIENCE_FIELDS - {"status"}:
-                if field in saved:
-                    setattr(experience, field, saved[field])
-
-            existing = {
-                fact.id: fact
-                for fact in session.execute(
-                    select(ExperienceFact).where(ExperienceFact.experience_id == experience_id)
-                ).scalars().all()
+            row = Resume(
+                label=effective_label,
+                file_name=safe_name,
+                file_path=str(stored_path),
+                file_sha256=file_sha256,
+                extracted_text=doc.text,
+                tags=_json_dumps(parsed_tags),
+                is_default=make_default,
+                created_at=_now(),
+            )
+            session.add(row)
+            session.commit()
+            session.refresh(row)
+            resume_dict = self._resume_dict(row)
+            resume_dict["extractable"] = doc.extractable
+            return {
+                "duplicate": False,
+                "extractable": doc.extractable,
+                "resume": resume_dict,
             }
-            snapshot_ids: set[int] = set()
-            for item in payload["facts"]:
-                item_id = item.get("id")
-                fact = existing.get(item_id)
-                if fact is None:
-                    # Preserve the original fact ID so provenance and history stay stable.
-                    fact = ExperienceFact(
-                        id=item_id,
-                        experience_id=experience_id,
-                        created_at=utcnow(),
-                    )
-                    session.add(fact)
-                    existing[item_id] = fact
-                for field in ("content", "category", "skills", "source_id", "source_locator", "confidence"):
-                    setattr(fact, field, item.get(field))
-                # Confirmation is monotonic — never resurrect an old UNVERIFIED
-                # status over an already confirmed fact.
-                snapshot_status = item.get("verification_status", UNVERIFIED)
-                if fact.verification_status != CONFIRMED:
-                    fact.verification_status = snapshot_status
-                fact.version = max(int(fact.version or 0), int(item.get("version") or 0)) + 1
-                fact.is_deleted = False
-                fact.updated_at = utcnow()
-                session.flush()
-                snapshot_ids.add(item_id)
 
-            # Facts added after the restored snapshot become soft-deleted, not
-            # physically removed — their IDs and history remain reserved.
-            for fact_id, fact in existing.items():
-                if fact_id not in snapshot_ids and not fact.is_deleted:
-                    fact.is_deleted = True
-                    fact.updated_at = utcnow()
-
-            experience.current_version += 1
-            experience.updated_at = utcnow()
-            # Append a new immutable RESTORE snapshot; never rewrite `row`.
-            self.snapshot(session, experience, "RESTORE", f"restored from version {version}")
-            reindex_experience(session, experience_id)
-            session.commit()
-            return self.detail(experience_id)
-
-    def archive(self, experience_id: int) -> dict:
-        return self._set_status(experience_id, "ARCHIVED", "ARCHIVE", "experience archived")
-
-    def unarchive(self, experience_id: int) -> dict:
-        return self._set_status(experience_id, "ACTIVE", "RESTORE", "experience restored")
-
-    def _set_status(self, experience_id: int, status: str, event: str, note: str) -> dict:
+    def list_resumes(self) -> list[dict[str, Any]]:
         with self.sessions() as session:
-            experience = self._get_experience(session, experience_id)
-            experience.status = status
-            experience.archived_at = utcnow() if status == "ARCHIVED" else None
-            experience.current_version += 1
-            experience.updated_at = utcnow()
-            self.snapshot(session, experience, event, note)
-            session.commit()
-            return self._experience_dict(experience)
+            rows = session.execute(
+                select(Resume).order_by(Resume.is_default.desc(), Resume.id.desc())
+            ).scalars().all()
+            return [self._resume_dict(row) for row in rows]
 
-    # -- facts ------------------------------------------------------------
-    def add_fact(
+    def get_resume(self, resume_id: int) -> dict[str, Any] | None:
+        with self.sessions() as session:
+            row = session.get(Resume, resume_id)
+            return self._resume_dict(row) if row is not None else None
+
+    def set_default_resume(self, resume_id: int) -> dict[str, Any]:
+        with self.sessions() as session:
+            row = session.get(Resume, resume_id)
+            if row is None:
+                raise LookupError(f"resume not found: {resume_id}")
+            session.execute(update(Resume).values(is_default=False))
+            row.is_default = True
+            session.commit()
+            session.refresh(row)
+            return self._resume_dict(row)
+
+    def update_resume(
         self,
-        experience_id: int,
+        resume_id: int,
         *,
-        content: str,
-        category: str = "OTHER",
-        skills: list[str] | None = None,
-        source_type: str = "manual",
-        locator: str | None = None,
-        evidence: str | None = None,
-        confirm: bool = False,
-    ) -> int:
-        content = content.strip()
-        if not content:
-            raise ValueError("fact content is required")
+        label: str | None = None,
+        tags: list[str] | str | None = None,
+        is_default: bool | None = None,
+    ) -> dict[str, Any]:
         with self.sessions() as session:
-            experience = self._get_experience(session, experience_id)
-            source = self.create_source(
-                session,
-                user_id=self.user_id,
-                source_type="user_confirmed" if confirm else source_type,
-                locator=locator,
-                evidence=evidence,
-            )
-            now = utcnow()
-            fact = ExperienceFact(
-                experience_id=experience_id,
-                content=content,
-                category=category,
-                skills=_dumps(skills) if skills else None,
-                source_id=source.id,
-                source_locator=locator,
-                verification_status=CONFIRMED if confirm else UNVERIFIED,
-                confidence=1.0 if confirm else 0.0,
-                confirmed_at=now if confirm else None,
-                version=1,
-                created_at=now,
-                updated_at=now,
-            )
-            session.add(fact)
+            row = session.get(Resume, resume_id)
+            if row is None:
+                raise LookupError(f"resume not found: {resume_id}")
+            if label is not None and label.strip():
+                row.label = label.strip()
+            if tags is not None:
+                row.tags = _json_dumps(_parse_str_list(tags))
+            if is_default is True:
+                session.execute(update(Resume).values(is_default=False))
+                row.is_default = True
+            elif is_default is False:
+                row.is_default = False
+            session.commit()
+            session.refresh(row)
+            return self._resume_dict(row)
+
+    def delete_resume(self, resume_id: int) -> bool:
+        with self.sessions() as session:
+            row = session.get(Resume, resume_id)
+            if row is None:
+                return False
+            was_default = bool(row.is_default)
+            stored_path = Path(row.file_path)
+            session.delete(row)
             session.flush()
-            experience.current_version += 1
-            experience.updated_at = now
-            self.snapshot(session, experience, "FACT_ADD", "fact added")
-            _sync_fact(session, fact)
-            session.commit()  # fact + index in one transaction
-            return fact.id
+            if was_default:
+                newest = session.execute(
+                    select(Resume).order_by(Resume.created_at.desc(), Resume.id.desc()).limit(1)
+                ).scalar_one_or_none()
+                if newest is not None:
+                    newest.is_default = True
+            session.commit()
 
-    def verify_fact(self, fact_id: int) -> dict:
-        with self.sessions() as session:
-            fact = session.get(ExperienceFact, fact_id)
-            if fact is None or fact.is_deleted:
-                raise LookupError(f"fact not found: {fact_id}")
-            experience = self._get_experience(session, fact.experience_id)
-            if fact.verification_status != CONFIRMED:
-                fact.verification_status = CONFIRMED
-                fact.confidence = max(fact.confidence, 1.0)
-                fact.confirmed_at = utcnow()
-                fact.version += 1
-                fact.updated_at = utcnow()
-                experience.current_version += 1
-                experience.updated_at = utcnow()
-                self.snapshot(session, experience, "FACT_VERIFY", f"fact {fact_id} confirmed")
-                # Reindex so BM25/skills reflect the confirmed fact consistently.
-                _sync_fact(session, fact)
-                session.commit()
-            return self._fact_dict(fact)
-
-    def delete_fact(self, fact_id: int) -> None:
-        with self.sessions() as session:
-            fact = session.get(ExperienceFact, fact_id)
-            if fact is None:
-                raise LookupError(f"fact not found: {fact_id}")
-            experience = self._get_experience(session, fact.experience_id)
-            if not fact.is_deleted:
-                fact.is_deleted = True
-                fact.updated_at = utcnow()
-                experience.current_version += 1
-                experience.updated_at = utcnow()
-                self.snapshot(session, experience, "FACT_DELETE", f"fact {fact_id} deleted")
-                # index_fact sees is_deleted=True and removes the row in-transaction.
-                _sync_fact(session, fact)
-                session.commit()
+        if self.resumes_dir is not None and stored_path.is_file():
+            try:
+                if stored_path.resolve().is_relative_to(self.resumes_dir.resolve()):
+                    stored_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return True

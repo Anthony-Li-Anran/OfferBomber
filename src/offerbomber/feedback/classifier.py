@@ -19,14 +19,14 @@ CATEGORIES = [
 
 # (compiled pattern, category). Ordered: more specific first.
 _PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\boffer\s+(letter|of employment)\b|\bwe(?:\'ve|\s+have)?\s+decided\s+to\s+offer\b|录用通知|正式录取|发放\s*offer", re.I), "OFFER"),
-    (re.compile(r"\brejection\b|\bnot (?:selected|moving forward|successful)\b|we regret to inform|很遗憾|未通过|不匹配|不合适", re.I), "REJECTION"),
-    (re.compile(r"\binterview\b|\bschedule\s+(?:an?\s+)?(?:call|meeting)\b|面试|面谈|视频面试|电话面试", re.I), "INTERVIEW_INVITATION"),
-    (re.compile(r"\bassessment\b|\bonline test\b|\btake-home\b|\bcoding challenge\b|笔试|在线测评|测评邀请", re.I), "ASSESSMENT_INVITATION"),
-    (re.compile(r"\b(reschedule|availability|confirm your time|scheduling)\b|改期|确认时间|协调时间", re.I), "SCHEDULING_REQUEST"),
-    (re.compile(r"\b(additional information|please provide|documents? required|proof of)\b|请提供|补充材料|材料", re.I), "ADDITIONAL_INFORMATION"),
-    (re.compile(r"\b(application received|we have received your application|thank you for applying)\b|已收到你的申请|申请已收到", re.I), "APPLICATION_RECEIVED"),
-    (re.compile(r"\b(follow[- ]?up|checking in|status update)\b|跟进|进展", re.I), "FOLLOW_UP"),
+    (re.compile(r"\boffer\s+(letter|of employment)\b|\bwe(?:\'ve|\s+have)?\s+decided\s+to\s+offer\b|录用通知|正式录取|发放\s*offer", re.IGNORECASE), "OFFER"),
+    (re.compile(r"\brejection\b|\bnot (?:selected|moving forward|successful)\b|we regret to inform|很遗憾|未通过|不匹配|不合适", re.IGNORECASE), "REJECTION"),
+    (re.compile(r"\binterview\b|\bschedule\s+(?:an?\s+)?(?:call|meeting)\b|面试|面谈|视频面试|电话面试", re.IGNORECASE), "INTERVIEW_INVITATION"),
+    (re.compile(r"\bassessment\b|\bonline test\b|\btake-home\b|\bcoding challenge\b|笔试|在线测评|测评邀请", re.IGNORECASE), "ASSESSMENT_INVITATION"),
+    (re.compile(r"\b(reschedule|availability|confirm your time|scheduling)\b|改期|确认时间|协调时间", re.IGNORECASE), "SCHEDULING_REQUEST"),
+    (re.compile(r"\b(additional information|please provide|documents? required|proof of)\b|请提供|补充材料|材料", re.IGNORECASE), "ADDITIONAL_INFORMATION"),
+    (re.compile(r"\b(application received|we have received your application|thank you for applying)\b|已收到你的申请|申请已收到", re.IGNORECASE), "APPLICATION_RECEIVED"),
+    (re.compile(r"\b(follow[- ]?up|checking in|status update)\b|跟进|进展", re.IGNORECASE), "FOLLOW_UP"),
 ]
 
 

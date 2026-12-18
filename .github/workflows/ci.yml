@@ -23,8 +23,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
-          python -m pip install respx httpx
-          python -c "import keyring; print('keyring', keyring.__version__)"
+          python -c "from importlib.metadata import version; print('keyring', version('keyring')); print('fastapi', version('fastapi'))"
 
       - name: Check imports (compileall)
         run: python -m compileall -q src
@@ -34,9 +33,28 @@ jobs:
           workdir=$(mktemp -d)
           cd "$workdir"
           offerbomber --help > /dev/null
-          offerbomber init
-          offerbomber doctor
-          offerbomber agent status
+          offerbomber init --json > init_out.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          payload = json.loads(Path("init_out.json").read_text(encoding="utf-8"))
+          assert payload.get("ok") is True, payload
+          expected = {
+              "user_profile",
+              "resumes",
+              "jobs",
+              "applications",
+              "email_accounts",
+              "email_messages",
+              "status_events",
+              "app_settings",
+          }
+          tables = set(payload.get("tables", []))
+          assert expected <= tables, f"missing tables: {expected - tables}"
+          print("fresh install smoke OK")
+          PY
+          rm -rf "$workdir"
 
       - name: Check tracked files for obvious secrets
         run: |
@@ -80,17 +98,60 @@ jobs:
           OFFERBOMBER_DB_URL: sqlite:///${{ github.workspace }}/.ci-migrations.db
         run: |
           python -m alembic upgrade head
-          python -c "import sqlite3; c=sqlite3.connect('.ci-migrations.db'); t={r[0] for r in c.execute(\"select name from sqlite_master where type='table'\")}; required={'mcp_confirmations','resume_versions','search_profiles','email_accounts','email_sync_cursors','email_send_records','automation_grants','application_drafts','automation_states','discovery_runs'}; assert required <= t, required - t; cols={r[1] for r in c.execute('pragma table_info(automation_states)')}; assert {'sent_week','week_start'} <= cols; assert 'profile_id' in {r[1] for r in c.execute('pragma table_info(application_drafts)')}; print('migration schema OK')"
-          python -m alembic downgrade base
+          python - <<'PY'
+          import sqlite3
 
-      - name: Run universal mail protocol and release-candidate regressions
-        env:
-          PYTHONPATH: ${{ github.workspace }}/src
-        run: python -m pytest -q tests/test_phase41_email.py tests/test_phase41_protocol.py tests/test_release_050rc1.py
+          conn = sqlite3.connect(".ci-migrations.db")
+          tables = {
+              row[0]
+              for row in conn.execute(
+                  "SELECT name FROM sqlite_master WHERE type='table'"
+              )
+          }
+          expected = {
+              "user_profile",
+              "resumes",
+              "jobs",
+              "applications",
+              "email_accounts",
+              "email_messages",
+              "status_events",
+              "app_settings",
+          }
+          user_tables = tables - {"alembic_version", "sqlite_sequence"}
+          assert user_tables == expected, f"unexpected schema: {user_tables} != {expected}"
+          indexes = {
+              row[0]
+              for row in conn.execute(
+                  "SELECT name FROM sqlite_master WHERE type='index'"
+              )
+          }
+          assert "uq_app_active_job_recipient" in indexes, indexes
+          conn.close()
+          print("migration upgrade schema OK")
+          PY
+          python -m alembic downgrade base
+          python - <<'PY'
+          import sqlite3
+
+          conn = sqlite3.connect(".ci-migrations.db")
+          tables = {
+              row[0]
+              for row in conn.execute(
+                  "SELECT name FROM sqlite_master WHERE type='table'"
+              )
+          }
+          remaining = tables - {"alembic_version", "sqlite_sequence"}
+          assert remaining == set(), f"tables left after downgrade: {remaining}"
+          conn.close()
+          print("migration downgrade OK")
+          PY
+          rm -f .ci-migrations.db
+
+      - name: Lint with ruff
+        run: ruff check src tests
 
       - name: Run test suite
         env:
           PYTHONPATH: ${{ github.workspace }}/src
-          # No real credentials. Tests that need a live API key must skip/mock.
-          OFFERBOMBER_RXRESUME_API_KEY: ""
         run: python -m pytest -q

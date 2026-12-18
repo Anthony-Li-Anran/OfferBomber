@@ -1,1 +1,0 @@
-"""OfferBomber package."""

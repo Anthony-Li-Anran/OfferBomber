@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OfferBomber v1.0 · 本地求职投递控制台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">OB</div>
+        <div>
+          <h1>OfferBomber <span class="version-pill">v1.0</span></h1>
+          <p class="subtitle">Local-First 国内求职筛选 · 批量投递 · 进度看板</p>
+        </div>
+      </div>
+
+      <div class="summary-strip" id="summary-strip" aria-live="polite">
+        <div class="kpi-pill">
+          <span class="kpi-label">今日邮件</span>
+          <strong id="kpi-daily-send">0 / 30</strong>
+        </div>
+        <div class="kpi-pill">
+          <span class="kpi-label">待发草稿</span>
+          <strong id="kpi-pending-drafts">0</strong>
+        </div>
+        <div class="kpi-pill">
+          <span class="kpi-label">待网申</span>
+          <strong id="kpi-pending-portal">0</strong>
+        </div>
+        <div class="kpi-pill">
+          <span class="kpi-label">待确认回信</span>
+          <strong id="kpi-pending-reviews">0</strong>
+        </div>
+        <div class="kpi-pill" id="kpi-email-status-pill">
+          <span class="kpi-label">邮箱状态</span>
+          <strong id="kpi-email-configured">未配置</strong>
+        </div>
+      </div>
+    </header>
+
+    <nav class="main-nav" aria-label="主导航">
+      <button type="button" class="nav-tab active" data-view="screening">1. 岗位筛选库</button>
+      <button type="button" class="nav-tab" data-view="apply">2. 批量投递与审批台</button>
+      <button type="button" class="nav-tab" data-view="kanban">3. 投递进度看板</button>
+      <button type="button" class="nav-tab" data-view="profile">4. 个人中心与邮箱设置</button>
+    </nav>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <main class="main-content">
+      <!-- ==================== View 1: 岗位筛选库 ==================== -->
+      <section id="view-screening" class="view-panel active">
+        <div class="panel-header">
+          <div>
+            <h2>岗位筛选库</h2>
+            <p class="muted">筛选 AI 宿主或手动导入的岗位，查看匹配度与推荐简历，批量加入待投递或归档。</p>
+          </div>
+          <div class="header-actions">
+            <button type="button" class="btn btn-primary" id="btn-open-import-modal">+ 批量导入岗位</button>
+          </div>
+        </div>
+
+        <form id="jobs-filter-form" class="filter-bar">
+          <label>
+            阶段
+            <select id="filter-stage">
+              <option value="">全部阶段</option>
+              <option value="NEW" selected>NEW (待筛选)</option>
+              <option value="SHORTLISTED">SHORTLISTED (待投递)</option>
+              <option value="APPLIED">APPLIED (已投递)</option>
+              <option value="ASSESSMENT">ASSESSMENT (笔试)</option>
+              <option value="INTERVIEW">INTERVIEW (面试)</option>
+              <option value="OFFER">OFFER</option>
+              <option value="REJECTED">REJECTED</option>
+              <option value="ARCHIVED">ARCHIVED (已归档)</option>
+            </select>
+          </label>
+          <label>
+            渠道
+            <select id="filter-channel">
+              <option value="">全部渠道</option>
+              <option value="email">email (邮件直投)</option>
+              <option value="portal">portal (官网网申)</option>
+              <option value="both">both (双渠道)</option>
+            </select>
+          </label>
+          <label>
+            城市
+            <input type="text" id="filter-location" placeholder="如 北京 / 上海" />
+          </label>
+          <label>
+            最低匹配分
+            <input type="number" id="filter-min-score" min="0" max="100" step="1" placeholder="0-100" />
+          </label>
+          <label class="grow">
+            关键词
+            <input type="text" id="filter-query" placeholder="公司、岗位名称或 JD 关键词" />
+          </label>
+          <div class="filter-buttons">
+            <button type="submit" class="btn btn-secondary">筛选</button>
+            <button type="button" class="btn btn-ghost" id="btn-reset-job-filters">重置</button>
+          </div>
+        </form>
+
+        <div class="batch-toolbar">
+          <label class="checkbox-label">
+            <input type="checkbox" id="jobs-select-all" />
+            <span>全选当前页</span>
+          </label>
+          <span class="muted" id="jobs-selected-count">已选 0 项</span>
+          <div class="spacer"></div>
+          <button type="button" class="btn btn-primary" id="btn-batch-shortlist">加入待投递 (SHORTLISTED)</button>
+          <button type="button" class="btn btn-danger-outline" id="btn-batch-archive">淘汰归档 (ARCHIVED)</button>
+        </div>
+
+        <div id="jobs-list" class="card-list"></div>
+      </section>
+
+      <!-- ==================== View 2: 批量投递与审批台 ==================== -->
+      <section id="view-apply" class="view-panel">
+        <div class="panel-header">
+          <div>
+            <h2>批量投递与审批台</h2>
+            <p class="muted">邮件直投需人工审批与二次确认；官网网申提供快捷资料卡与一键打开链接。</p>
+          </div>
+          <div class="sub-tabs" role="tablist">
+            <button type="button" class="sub-tab active" data-apply-tab="email">Tab A · 邮件批量审批</button>
+            <button type="button" class="sub-tab" data-apply-tab="portal">Tab B · 网申半自动清单</button>
+          </div>
+        </div>
+
+        <!-- Tab A: 邮件批量审批 -->
+        <div id="apply-tab-email" class="apply-subpanel active">
+          <div class="batch-toolbar">
+            <label class="checkbox-label">
+              <input type="checkbox" id="apps-select-all" />
+              <span>全选可操作草稿</span>
+            </label>
+            <label class="inline-label">
+              状态筛选:
+              <select id="filter-app-status">
+                <option value="">全部状态</option>
+                <option value="DRAFT">DRAFT (草稿)</option>
+                <option value="APPROVED">APPROVED (已审批)</option>
+                <option value="FAILED">FAILED (失败)</option>
+                <option value="UNKNOWN_DELIVERY">UNKNOWN_DELIVERY (投递存疑)</option>
+                <option value="SENT">SENT (已发送)</option>
+              </select>
+            </label>
+            <span class="muted" id="apps-quota-hint">今日剩余额度: -</span>
+            <div class="spacer"></div>
+            <button type="button" class="btn btn-secondary" id="btn-approve-selected">仅审批选中</button>
+            <button type="button" class="btn btn-primary" id="btn-open-send-modal">确认批量发送</button>
+          </div>
+
+          <div id="send-result-banner" class="banner hidden" aria-live="polite"></div>
+          <div id="applications-list" class="card-list"></div>
+        </div>
+
+        <!-- Tab B: 网申半自动清单 -->
+        <div id="apply-tab-portal" class="apply-subpanel">
+          <div class="portal-layout">
+            <div class="portal-main">
+              <div class="section-subheader">
+                <h3>待网申岗位 (SHORTLISTED · portal / both)</h3>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh-portal">刷新清单</button>
+              </div>
+              <div id="portal-jobs-list" class="card-list"></div>
+            </div>
+
+            <aside class="portal-sidebar card" aria-label="网申快捷资料卡">
+              <div class="section-subheader">
+                <h3>网申快捷资料卡</h3>
+                <span class="badge badge-info">一键复制</span>
+              </div>
+              <p class="muted small">点击任意字段右侧复制按钮，快速粘贴到企业官网网申表单。</p>
+              <div id="quick-copy-card" class="quick-copy-list"></div>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== View 3: 投递进度看板 ==================== -->
+      <section id="view-kanban" class="view-panel">
+        <div class="panel-header">
+          <div>
+            <h2>投递进度看板</h2>
+            <p class="muted">一键同步邮箱回信，自动关联高置信度通知，人工确认低置信度或歧义邮件。</p>
+          </div>
+          <div class="header-actions">
+            <label class="checkbox-label">
+              <input type="checkbox" id="toggle-show-archived" />
+              <span>显示 ARCHIVED 列</span>
+            </label>
+            <button type="button" class="btn btn-primary" id="btn-sync-inbox">一键同步邮箱回信</button>
+          </div>
+        </div>
+
+        <div id="sync-result-banner" class="banner hidden" aria-live="polite"></div>
+
+        <details id="review-queue-panel" class="card review-queue-card" open>
+          <summary class="review-queue-summary">
+            <span>待人工确认回信区</span>
+            <span class="badge badge-warn" id="review-queue-count">0</span>
+          </summary>
+          <div id="email-reviews-list" class="review-list"></div>
+        </details>
+
+        <div id="kanban-board" class="kanban-board"></div>
+      </section>
+
+      <!-- ==================== View 4: 个人中心 ==================== -->
+      <section id="view-profile" class="view-panel">
+        <div class="panel-header">
+          <div>
+            <h2>个人中心 · 简历库 · 邮箱与频控设置</h2>
+            <p class="muted">所有邮箱密码/授权码仅保存于系统 Keyring 或 0600 本地凭据文件，绝不写入 config.yaml 或 SQLite。</p>
+          </div>
+        </div>
+
+        <div class="profile-grid">
+          <!-- 简历库 -->
+          <section class="card">
+            <h3>1. 多版本 PDF 简历库</h3>
+            <form id="resume-upload-form" class="stack-form">
+              <label>
+                选择 PDF 简历
+                <input type="file" id="resume-file-input" accept=".pdf,application/pdf" required />
+              </label>
+              <div class="form-row">
+                <label>
+                  版本标签
+                  <input type="text" id="resume-label-input" placeholder="如：后端实习_字节版" />
+                </label>
+                <label>
+                  技能/方向标签 (逗号分隔)
+                  <input type="text" id="resume-tags-input" placeholder="Python, Go, 分布式" />
+                </label>
+              </div>
+              <label class="checkbox-label">
+                <input type="checkbox" id="resume-default-input" />
+                <span>设为默认简历</span>
+              </label>
+              <div>
+                <button type="submit" class="btn btn-primary">上传并提取文本</button>
+              </div>
+            </form>
+            <div id="resumes-list" class="card-list compact"></div>
+          </section>
+
+          <!-- 个人资料与快捷卡 -->
+          <section class="card">
+            <h3>2. 个人档案与网申快捷卡</h3>
+            <form id="profile-form" class="stack-form">
+              <div class="form-row">
+                <label>姓名 <input type="text" id="prof-name" /></label>
+                <label>手机号 <input type="text" id="prof-phone" /></label>
+              </div>
+              <div class="form-row">
+                <label>联系邮箱 <input type="email" id="prof-email" /></label>
+                <label>毕业年份 <input type="text" id="prof-grad-year" placeholder="2026" /></label>
+              </div>
+              <div class="form-row">
+                <label>学校 <input type="text" id="prof-school" /></label>
+                <label>专业 <input type="text" id="prof-major" /></label>
+                <label>学历 <input type="text" id="prof-degree" placeholder="硕士 / 本科" /></label>
+              </div>
+              <div class="form-row">
+                <label>目标岗位 (逗号分隔) <input type="text" id="prof-roles" placeholder="后端开发, 算法实习" /></label>
+                <label>意向城市 (逗号分隔) <input type="text" id="prof-cities" placeholder="北京, 上海, 杭州" /></label>
+              </div>
+              <label>
+                个人链接 (JSON 对象，如 {"github": "https://...", "blog": "https://..."})
+                <textarea id="prof-links" rows="3" placeholder='{"github": "https://github.com/username"}'></textarea>
+              </label>
+              <label>
+                自我介绍 / 通用网申开放题模板
+                <textarea id="prof-self-intro" rows="4" placeholder="简述核心项目经验、技术栈与求职优势..."></textarea>
+              </label>
+              <div>
+                <button type="submit" class="btn btn-primary">保存个人资料</button>
+              </div>
+            </form>
+          </section>
+
+          <!-- 邮箱配置 -->
+          <section class="card">
+            <h3>3. 投递与回信同步邮箱配置</h3>
+            <form id="email-setup-form" class="stack-form">
+              <div class="form-row">
+                <label>
+                  邮箱地址
+                  <input type="email" id="email-address-input" placeholder="name@qq.com / @163.com" required />
+                </label>
+                <label>
+                  邮箱预设
+                  <select id="email-preset-select">
+                    <option value="">自动识别 / 自定义</option>
+                  </select>
+                </label>
+              </div>
+
+              <div id="email-preset-hint" class="banner banner-info hidden"></div>
+
+              <div class="form-row">
+                <label>IMAP 服务器 <input type="text" id="email-imap-host" placeholder="imap.qq.com" /></label>
+                <label>IMAP 端口 <input type="number" id="email-imap-port" value="993" /></label>
+                <label>
+                  IMAP 加密
+                  <select id="email-imap-security">
+                    <option value="ssl">ssl</option>
+                    <option value="starttls">starttls</option>
+                    <option value="none">none (仅本地回环)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-row">
+                <label>SMTP 服务器 <input type="text" id="email-smtp-host" placeholder="smtp.qq.com" /></label>
+                <label>SMTP 端口 <input type="number" id="email-smtp-port" value="465" /></label>
+                <label>
+                  SMTP 加密
+                  <select id="email-smtp-security">
+                    <option value="ssl">ssl</option>
+                    <option value="starttls">starttls</option>
+                    <option value="none">none (仅本地回环)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-row">
+                <label>
+                  认证方式
+                  <select id="email-auth-method">
+                    <option value="app_password">授权码 (app_password)</option>
+                    <option value="password">密码 (password)</option>
+                    <option value="oauth2">OAuth2 Token</option>
+                  </select>
+                </label>
+                <label>
+                  凭据存储后端
+                  <select id="email-backend-select">
+                    <option value="auto">auto (优先 OS Keyring，否则 0600 文件)</option>
+                    <option value="keyring">keyring (系统钥匙串)</option>
+                    <option value="file">file (0600 本地加密权限文件)</option>
+                  </select>
+                </label>
+              </div>
+              <label>
+                授权码 / 密码 (遮罩输入，绝不入库)
+                <input type="password" id="email-secret-input" autocomplete="new-password" placeholder="输入 16 位授权码或密码" />
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="email-is-default" checked />
+                <span>设为默认发送与同步邮箱</span>
+              </label>
+              <div class="header-actions">
+                <button type="submit" class="btn btn-primary">保存并连通性测试 (doctor)</button>
+              </div>
+            </form>
+            <div id="email-doctor-banner" class="banner hidden" aria-live="polite"></div>
+            <h4 class="subsection-title">已配置邮箱账号</h4>
+            <div id="email-accounts-list" class="card-list compact"></div>
+          </section>
+
+          <!-- 发送频控设置 -->
+          <section class="card">
+            <h3>4. 邮件防封控与频控设置</h3>
+            <form id="settings-form" class="stack-form">
+              <div class="form-row">
+                <label>
+                  每日发送上限 (daily_send_limit)
+                  <input type="number" id="setting-daily-limit" min="0" max="500" value="30" />
+                </label>
+                <label>
+                  发送间隔秒数 (send_interval_seconds)
+                  <input type="number" id="setting-send-interval" min="0" max="300" step="0.5" value="8" />
+                </label>
+              </div>
+              <div>
+                <button type="submit" class="btn btn-primary">保存发送设置</button>
+              </div>
+            </form>
+          </section>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ==================== Modals ==================== -->
+  <div id="modal-import" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-import-title">
+    <div class="modal-backdrop" data-close-modal="modal-import"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-import-title">批量导入岗位 (JSON / CSV / 文本)</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-import">关闭</button>
+      </div>
+      <form id="jobs-import-form" class="stack-form">
+        <div class="form-row">
+          <label>
+            格式
+            <select id="import-format">
+              <option value="auto">auto (自动识别)</option>
+              <option value="json">JSON</option>
+              <option value="csv">CSV</option>
+              <option value="text">纯文本 JD 块</option>
+            </select>
+          </label>
+          <label>
+            来源标记
+            <input type="text" id="import-source-type" value="manual" />
+          </label>
+        </div>
+        <label>
+          粘贴岗位数据
+          <textarea id="import-raw-text" rows="10" placeholder='粘贴 JSON 数组、CSV 表格，或按空行分隔的纯文本岗位（包含公司、岗位、投递邮箱/链接）'></textarea>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-import">取消</button>
+          <button type="submit" class="btn btn-primary">立即导入并去重</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="modal-send-confirm" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-send-title">
+    <div class="modal-backdrop" data-close-modal="modal-send-confirm"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-send-title">确认批量发送邮件</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-send-confirm">关闭</button>
+      </div>
+      <div id="send-confirm-body" class="stack-form"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-modal="modal-send-confirm">取消</button>
+        <button type="button" class="btn btn-primary" id="btn-confirm-send-execute">确认发送选中邮件</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-create-draft" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-draft-title">
+    <div class="modal-backdrop" data-close-modal="modal-create-draft"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-draft-title">创建邮件投递草稿</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-create-draft">关闭</button>
+      </div>
+      <form id="create-draft-form" class="stack-form">
+        <input type="hidden" id="draft-job-id" />
+        <p class="muted" id="draft-job-subtitle"></p>
+        <label>收件邮箱 <input type="email" id="draft-recipient-email" required /></label>
+        <label>邮箱来源证据 (recipient_evidence) <input type="text" id="draft-recipient-evidence" required placeholder="如：JD 原文指定投递邮箱" /></label>
+        <label>绑定简历 <select id="draft-resume-id"></select></label>
+        <label>邮件主题 <input type="text" id="draft-subject" required /></label>
+        <label>邮件正文 <textarea id="draft-body" rows="6" required></textarea></label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-create-draft">取消</button>
+          <button type="submit" class="btn btn-primary">保存草稿</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="modal-timeline" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-timeline-title">
+    <div class="modal-backdrop" data-close-modal="modal-timeline"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-timeline-title">岗位状态流转时间线</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-timeline">关闭</button>
+      </div>
+      <div id="timeline-content" class="timeline-list"></div>
+    </div>
+  </div>
+
+  <div id="modal-resume-text" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-resume-text-title">
+    <div class="modal-backdrop" data-close-modal="modal-resume-text"></div>
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3 id="modal-resume-text-title">简历提取文本预览</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-resume-text">关闭</button>
+      </div>
+      <pre id="resume-text-preview" class="code-preview"></pre>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
