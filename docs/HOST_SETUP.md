@@ -2,22 +2,24 @@
 
 This guide covers connecting **WorkBuddy**, **DeepSeek Harness**, **Codex**, and **Claude Code** to OfferBomber v1.0, followed by step-by-step textual walkthroughs of the entire job-hunting workflow.
 
-> **Before you begin**: Install OfferBomber in a Python 3.12+ environment and initialize your workspace:
-> ```bash
-> pip install -e .
-> offerbomber init
-> ```
-> Replace `/path/to/OfferBomber` (or `D:/OfferBomber` on Windows) and the virtual-environment `offerbomber` / `python` path in the snippets below with your actual local paths.
+## 0. One-Sentence Zero-Command Auto-Setup (Recommended for All Users)
+
+OfferBomber v1.0 ships [`AGENTS.md`](../AGENTS.md), [`CLAUDE.md`](../CLAUDE.md), and [`SKILL.md`](../SKILL.md) in the repository root so **WorkBuddy**, **DeepSeek Harness**, **Codex**, and **Claude Code** automatically know how to install and configure everything without asking non-technical users to run shell commands.
+
+Once the repo is opened in your AI host, the user simply says:
+> *“帮我把 OfferBomber 配置好，打开网页看板并带我开始找工作/实习。”*
+
+The host automatically checks/installs Python 3.12+, runs `offerbomber init --json`, starts `offerbomber ui --no-browser` in the background (`http://127.0.0.1:8765`), collects the user's PDF resume paths and profile preferences in conversation (`add_resume` + `update_profile` or CLI equivalents), and directs them to the opened Web UI only for entering their mailbox authorization code (**个人中心**) and confirming batch email sends (**批量投递与审批台**).
 
 ---
 
-## 1. Host Integration Snippets
+## 1. Host Integration Snippets (Optional Manual / MCP Registration)
 
 OfferBomber works with any AI host in **two ways**:
-1. **Skill + CLI (`--json`)**: Point the host at `SKILL.md` in the repository root and let it invoke `offerbomber ... --json` commands in your workspace.
-2. **Stdio MCP Server (10 Tools)**: Register `offerbomber mcp serve` (or `python -m offerbomber.integrations.mcp.server`) in your host's MCP configuration with `OFFERBOMBER_MCP_CONFIG` pointing to your `config.yaml`.
+1. **Skill + CLI (`--json`)**: Point the host at `SKILL.md` / `AGENTS.md` / `CLAUDE.md` in the repository root and let it invoke `offerbomber ... --json` commands in your workspace.
+2. **Stdio MCP Server (14 Tools)**: Register `offerbomber mcp serve` (or `python -m offerbomber.integrations.mcp.server`) in your host's MCP configuration with `OFFERBOMBER_MCP_CONFIG` pointing to your `config.yaml`.
 
-> **Security reminder**: Never put mailbox passwords or authorization codes in MCP configs or AI chat. Configure your mailbox in a local terminal (`offerbomber email setup`) or in the local Web UI (`offerbomber ui` → **个人中心**).
+> **Security reminder**: Never put mailbox passwords or authorization codes in MCP configs or AI chat. Configure your mailbox in the local Web UI (`offerbomber ui` → **个人中心**) or `offerbomber email setup` in a local terminal.
 
 ---
 
@@ -170,22 +172,16 @@ DeepSeek Harness supports both `SKILL.md` skill loading and stdio MCP server ent
 
 Because OfferBomber v1.0 pairs conversational AI hosts with a local zero-Node.js Web UI (`offerbomber ui`), here is the complete step-by-step workflow across all 4 phases.
 
-### Phase 1: Onboarding (Workspace, Multi-Resume PDFs, Profile Card & Mailbox)
+### Phase 1: Onboarding (Zero-Command Auto-Setup, Multi-Resume PDFs, Profile Card & Mailbox)
 
-1. **Initialize the local workspace**:
-   - Run `offerbomber init` in your terminal.
-   - Output confirms `config.yaml`, `.offerbomber/resumes/`, and the 8-table SQLite database `.offerbomber/offerbomber.db` are created and migrated to Alembic `head`.
-2. **Launch the local Web dashboard**:
-   - Run `offerbomber ui`.
-   - Your default browser opens `http://127.0.0.1:8765` (bound strictly to localhost).
-3. **Upload 1–N PDF resumes & fill your Quick-Copy Profile Card** (**View 4: 个人中心**):
-   - In the **简历库 (Resume Library)** panel, select a PDF (e.g., `后端实习_字节版.pdf`), set a label (`后端实习版`) and tags (`Python,Go,MySQL`), mark as default if desired, and click **上传简历**.
-   - OfferBomber extracts the PDF text via PyMuPDF and shows a preview modal so you can verify text extraction succeeded (scanned image-only PDFs surface an explicit warning).
-   - Repeat for additional role-specific resumes (e.g., `AI算法实习_通用版.pdf`).
-   - In the **个人资料与网申快捷卡 (Profile & Quick-Copy Card)** panel, fill in `name`, `phone`, `email`, `school`, `major`, `degree`, `graduation_year`, `target_roles`, `target_cities`, `links`, and `self_intro`, then click **保存资料**.
-4. **Configure your domestic mailbox safely** (**View 4: 个人中心** or local CLI):
-   - Enter your email address (e.g., `123456@qq.com` or `name@163.com`). The UI/CLI auto-detects the preset (`qq`, `163`, `126`, `139`, `189`, `outlook`, or `custom`) and displays the official instructions for generating a client authorization code (授权码).
-   - Enter your authorization code in the local password-masked field (or run `offerbomber email setup` in your local terminal—never paste the code into AI chat).
+1. **AI host initializes the local workspace & launches the Web dashboard automatically**:
+   - The host installs OfferBomber if needed, runs `offerbomber init --json`, and launches `offerbomber ui --no-browser` in the background (`http://127.0.0.1:8765`, bound strictly to localhost).
+2. **Share PDF resumes & job preferences in chat (or upload directly in View 4: 个人中心)**:
+   - In conversation, the user drops PDF file paths (e.g., `后端实习_字节版.pdf`, `AI算法实习_通用版.pdf`) and shares target roles/cities/education; the AI host saves them immediately via `add_resume` + `update_profile` (or `offerbomber resume add` + `offerbomber resume profile`).
+   - OfferBomber extracts PDF text via PyMuPDF and deduplicates by SHA-256 (scanned image-only PDFs surface an explicit warning). Users can also inspect or edit everything anytime in **个人中心**.
+3. **Configure your domestic mailbox safely** (**View 4: 个人中心**):
+   - Open `http://127.0.0.1:8765` → **个人中心**, enter your email address (e.g., `123456@qq.com` or `name@163.com`). The UI auto-detects the preset (`qq`, `163`, `126`, `139`, `189`, `outlook`, or `custom`) and displays the official instructions for generating a client authorization code (授权码).
+   - Enter your authorization code in the local password-masked field (never paste the code into AI chat).
    - Click **保存并测试连通性 (`doctor`)** to verify live IMAP and SMTP authentication. The secret is stored exclusively in your OS Keyring (or a `0600` credential file).
 
 ---

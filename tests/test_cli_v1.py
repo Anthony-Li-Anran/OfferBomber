@@ -183,6 +183,75 @@ def test_resume_cli_add_list_show_default_delete(tmp_path: Path, monkeypatch):
     assert _parse_json_stdout(bad_show)["error"] == "not_found"
 
 
+def test_resume_profile_cli_read_and_update(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["init", "--json"]).exit_code == 0
+
+    # Read empty profile
+    initial = runner.invoke(app, ["resume", "profile", "--json"])
+    assert initial.exit_code == 0, initial.stdout
+    init_payload = _parse_json_stdout(initial)
+    assert init_payload["ok"] is True
+    assert init_payload["profile"]["name"] == ""
+
+    # Update via flags
+    upd = runner.invoke(
+        app,
+        [
+            "resume", "profile",
+            "--name", "张三",
+            "--phone", "13900000000",
+            "--email", "zhangsan@example.com",
+            "--school", "清华大学",
+            "--major", "软件工程",
+            "--degree", "硕士",
+            "--graduation-year", "2026",
+            "--roles", "后端开发实习生,AI工程实习生",
+            "--cities", "北京,上海",
+            "--self-intro", "熟悉 Python/Go 后端开发",
+            "--links", '{"github": "https://github.com/zhangsan"}',
+            "--json",
+        ],
+    )
+    assert upd.exit_code == 0, upd.stdout
+    upd_payload = _parse_json_stdout(upd)
+    assert upd_payload["ok"] is True
+    prof = upd_payload["profile"]
+    assert prof["name"] == "张三"
+    assert prof["target_roles"] == ["后端开发实习生", "AI工程实习生"]
+    assert prof["target_cities"] == ["北京", "上海"]
+    assert prof["links"] == {"github": "https://github.com/zhangsan"}
+
+    # Update via --file overlaid by a flag
+    profile_file = tmp_path / "profile.json"
+    profile_file.write_text(
+        json.dumps(
+            {
+                "school": "北京大学",
+                "target_cities": ["杭州", "深圳"],
+                "self_intro": "来自文件",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    upd_file = runner.invoke(
+        app,
+        ["resume", "profile", "--file", str(profile_file), "--self-intro", "命令行覆盖", "--json"],
+    )
+    assert upd_file.exit_code == 0, upd_file.stdout
+    file_prof = _parse_json_stdout(upd_file)["profile"]
+    assert file_prof["school"] == "北京大学"
+    assert file_prof["target_cities"] == ["杭州", "深圳"]
+    assert file_prof["self_intro"] == "命令行覆盖"
+    assert file_prof["name"] == "张三"
+
+    # Invalid links JSON fails cleanly
+    bad = runner.invoke(app, ["resume", "profile", "--links", "not-json", "--json"])
+    assert bad.exit_code != 0
+    assert _parse_json_stdout(bad)["error"] == "invalid_input"
+
+
 def test_jobs_cli_import_list_show_score_stage(tmp_path: Path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert runner.invoke(app, ["init", "--json"]).exit_code == 0

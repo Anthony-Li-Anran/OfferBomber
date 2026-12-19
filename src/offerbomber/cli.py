@@ -32,11 +32,11 @@ app = typer.Typer(
     add_completion=False,
 )
 
-resume_app = typer.Typer(help="Manage 1-N PDF resumes", no_args_is_help=True)
+resume_app = typer.Typer(help="Manage 1-N PDF resumes and profile card", no_args_is_help=True)
 jobs_app = typer.Typer(help="Import, filter, score, and track job stages", no_args_is_help=True)
 apply_app = typer.Typer(help="Create drafts, send approved emails, and mark portal applications", no_args_is_help=True)
 email_app = typer.Typer(help="Configure mailbox presets, run diagnostics, and sync replies", no_args_is_help=True)
-mcp_app = typer.Typer(help="Run the 10-tool stdio MCP server for AI hosts", no_args_is_help=True)
+mcp_app = typer.Typer(help="Run the 14-tool stdio MCP server for AI hosts", no_args_is_help=True)
 
 app.add_typer(resume_app, name="resume")
 app.add_typer(jobs_app, name="jobs")
@@ -354,6 +354,79 @@ def resume_set_default(
             _echo_json({"ok": True, "resume": item})
         else:
             typer.echo(f"Default resume set to [{item['id']}] {item['label']}")
+    finally:
+        ctx.close()
+
+
+@resume_app.command("profile")
+def resume_profile(
+    file: Annotated[Path | None, typer.Option("--file", help="JSON file with profile fields")] = None,
+    name: Annotated[str | None, typer.Option("--name", help="Full name")] = None,
+    phone: Annotated[str | None, typer.Option("--phone", help="Phone number")] = None,
+    email: Annotated[str | None, typer.Option("--email", help="Contact email")] = None,
+    school: Annotated[str | None, typer.Option("--school", help="School / university")] = None,
+    major: Annotated[str | None, typer.Option("--major", help="Major / field of study")] = None,
+    degree: Annotated[str | None, typer.Option("--degree", help="Degree (e.g. 本科/硕士)")] = None,
+    graduation_year: Annotated[str | None, typer.Option("--graduation-year", help="Graduation year")] = None,
+    roles: Annotated[str | None, typer.Option("--roles", help="Comma-separated target roles")] = None,
+    cities: Annotated[str | None, typer.Option("--cities", help="Comma-separated target cities")] = None,
+    self_intro: Annotated[str | None, typer.Option("--self-intro", help="Short self-introduction")] = None,
+    links: Annotated[str | None, typer.Option("--links", help="JSON object of links, e.g. '{\"github\": \"...\"}'")] = None,
+    as_json: JsonOption = False,
+    config: ConfigOption = None,
+) -> None:
+    """View or update the personal job-preference and portal quick-copy profile card."""
+    ctx = _require_config(config, as_json=as_json)
+    try:
+        updates: dict[str, Any] = {}
+        if file is not None:
+            if not file.is_file():
+                _emit_error("file_not_found", f"profile JSON not found: {file}", as_json=as_json)
+            try:
+                loaded = json.loads(file.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                _emit_error("invalid_input", f"invalid JSON in {file}: {exc}", as_json=as_json)
+            if not isinstance(loaded, dict):
+                _emit_error("invalid_input", "profile JSON file must contain an object", as_json=as_json)
+            updates.update(loaded)
+
+        flag_fields: dict[str, Any] = {
+            "name": name,
+            "phone": phone,
+            "email": email,
+            "school": school,
+            "major": major,
+            "degree": degree,
+            "graduation_year": graduation_year,
+            "self_intro": self_intro,
+        }
+        for key, value in flag_fields.items():
+            if value is not None:
+                updates[key] = value
+        if roles is not None:
+            updates["target_roles"] = _split_csv(roles)
+        if cities is not None:
+            updates["target_cities"] = _split_csv(cities)
+        if links is not None:
+            updates["links"] = links
+
+        svc = ProfileService(ctx.sessions, resumes_dir=ctx.settings.storage.resumes_dir)
+        try:
+            profile = svc.update_profile(updates) if updates else svc.get_profile()
+        except ValueError as exc:
+            _emit_error("invalid_input", str(exc), as_json=as_json)
+
+        if as_json:
+            _echo_json({"ok": True, "profile": profile})
+        else:
+            typer.echo(
+                f"{profile['name'] or '(未填写姓名)'} | {profile['school']} {profile['major']} "
+                f"{profile['degree']} {profile['graduation_year']}".strip()
+            )
+            typer.echo(
+                f"  roles={', '.join(profile['target_roles']) or '-'}  "
+                f"cities={', '.join(profile['target_cities']) or '-'}"
+            )
     finally:
         ctx.close()
 

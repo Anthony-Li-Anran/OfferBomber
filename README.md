@@ -27,8 +27,8 @@ OfferBomber v1.0 is built for students and job seekers targeting domestic full-t
 flowchart TB
     subgraph Host["AI Host Layer (Zero Extra API Key)"]
         H["WorkBuddy / DeepSeek Harness / Codex / Claude Code"]
-        S["SKILL.md (Universal Workflow)"]
-        M["Stdio MCP Server (10 Tools)"]
+        S["SKILL.md / AGENTS.md / CLAUDE.md"]
+        M["Stdio MCP Server (14 Tools)"]
     end
 
     subgraph Interface["Local Interface Layer"]
@@ -65,6 +65,18 @@ flowchart TB
 ---
 
 ## Quickstart
+
+### 零门槛上手（不懂技术也能用）
+
+不需要懂 Python，也不需要自己敲任何终端命令。直接打开你的 AI 宿主（**WorkBuddy / DeepSeek Harness / Codex / Claude Code**），把本项目拉取或打开到本地工作区后，发给它这一句话：
+
+> **“请帮我把这个项目安装到本地并自动配置好 OfferBomber，帮我打开网页看板，然后一步步带我开始找工作/实习。”**
+
+项目内置的 [`SKILL.md`](SKILL.md)、[`AGENTS.md`](AGENTS.md) 与 [`CLAUDE.md`](CLAUDE.md) 会指导 AI 自动完成环境检查、安装、初始化、后台启动本地网页看板（`http://127.0.0.1:8765`），并通过聊天帮你导入 PDF 简历和求职资料卡。你唯一需要自己在网页里操作的只有两件事：
+1. 在打开的网页「个人中心」填写邮箱客户端授权码（安全起见绝不发在聊天里）；
+2. 在「批量投递与审批台」预览后点击「确认批量发送」。
+
+### 开发者手动安装（可选）
 
 Requires **Python 3.12+** (no Node.js, no Docker, no external database required).
 
@@ -121,28 +133,32 @@ Every command supports `--config PATH` (defaults to `./config.yaml`), and data/a
 |---|---|---|
 | `offerbomber init` | *(top-level)* | Create `config.yaml`, initialize `.offerbomber/`, run Alembic `upgrade head`, and seed default settings. |
 | `offerbomber ui` | *(top-level)* | Start the local zero-Node.js Web UI (`--host 127.0.0.1`, `--port 8765`, `--no-browser`). |
-| `offerbomber resume` | `add`, `list`, `show`, `delete` | Upload PDF resumes (with PyMuPDF text extraction & SHA-256 dedup), manage tags/default. |
+| `offerbomber resume` | `add`, `list`, `show`, `delete`, `set-default`, `profile` | Upload PDF resumes (PyMuPDF text extraction & SHA-256 dedup), manage tags/default, and view/update the profile quick-copy card. |
 | `offerbomber jobs` | `import`, `list`, `show`, `score`, `stage` | Import JSON/CSV/text jobs, Chinese-safe dedup, inspect details, write match scores, transition stages. |
 | `offerbomber apply` | `draft`, `list`, `send`, `mark-portal` | Create/inspect `DRAFT` applications, confirm & rate-limit send (`--yes`), or mark portal applications done. |
 | `offerbomber email` | `setup`, `list`, `doctor`, `sync`, `disconnect` | Guided mailbox setup (Keyring / `0600` file), live IMAP/SMTP diagnostics, incremental sync, disconnect. |
-| `offerbomber mcp` | `serve` | Run the 10-tool stdio MCP server (`OFFERBOMBER_MCP_CONFIG`). |
+| `offerbomber mcp` | `serve` | Run the 14-tool stdio MCP server (`OFFERBOMBER_MCP_CONFIG`). |
 
 ---
 
-## MCP Server (10 Tools, `stdio`)
+## MCP Server (14 Tools, `stdio`)
 
 Start via `offerbomber mcp serve` (or `python -m offerbomber.integrations.mcp.server`):
 
 1. `get_profile_and_resumes` — Fetch `user_profile` and PDF resumes (metadata + extracted text).
-2. `import_jobs` — Import structured job dicts, local JSON/CSV files, or raw text with Chinese-safe dedup.
-3. `list_jobs` — Filter & paginate jobs by stage, channel, location, min score, or keyword.
-4. `update_job_matches` — Persist `match_score`, `match_reason`, and `recommended_resume_id`.
-5. `update_job_stage` — Batch transition jobs between stages and record `status_events`.
-6. `create_application_drafts` — Create/update `DRAFT` emails with `recipient_evidence` & anti-duplicate checks.
-7. `list_applications` — List `DRAFT`, `APPROVED`, `SENT`, `FAILED`, `UNKNOWN_DELIVERY`, and `APPLIED_MANUAL` records.
-8. `sync_inbox` — Run incremental IMAP sync + bilingual reply classification; returns `human_queue` for uncertain items.
-9. `resolve_email_review` — Confirm a manual email-to-job match (with optional stage transition) or ignore it.
-10. `get_dashboard_summary` — Return stage counts, channel breakdown, daily send quota, and pending action counts.
+2. `update_profile` — Update the personal job-preference & portal quick-copy profile card directly from conversation.
+3. `add_resume` — Upload a local PDF resume, deduplicate by SHA-256, and extract text via PyMuPDF.
+4. `import_jobs` — Import structured job dicts, local JSON/CSV files, or raw text with Chinese-safe dedup.
+5. `list_jobs` — Filter & paginate jobs by stage, channel, location, min score, or keyword.
+6. `update_job_fields` — Update a job's notes, email, portal URL, subject rule, city, or channel.
+7. `update_job_matches` — Persist `match_score`, `match_reason`, and `recommended_resume_id`.
+8. `update_job_stage` — Batch transition jobs between stages and record `status_events`.
+9. `create_application_drafts` — Create/update `DRAFT` emails with `recipient_evidence` & anti-duplicate checks.
+10. `mark_portal_applied` — Mark an online-portal application completed and advance stage to `APPLIED`.
+11. `list_applications` — List `DRAFT`, `APPROVED`, `SENT`, `FAILED`, `UNKNOWN_DELIVERY`, and `APPLIED_MANUAL` records.
+12. `sync_inbox` — Run incremental IMAP sync + bilingual reply classification; returns `human_queue` for uncertain items.
+13. `resolve_email_review` — Confirm a manual email-to-job match (with optional stage transition) or ignore it.
+14. `get_dashboard_summary` — Return stage counts, channel breakdown, daily send quota, and pending action counts.
 
 ---
 
@@ -172,7 +188,8 @@ Managed cleanly by Alembic (`src/offerbomber/migrations/versions/0001_v1_initial
 
 ## Documentation
 
-- [`SKILL.md`](SKILL.md) — Universal AI host skill instructions (WorkBuddy / DeepSeek Harness / Codex / Claude Code).
+- [`SKILL.md`](SKILL.md) — Universal AI host skill instructions (zero-tech one-sentence onboarding for WorkBuddy / DeepSeek Harness / Codex / Claude Code).
+- [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) — Auto-discovered entry instructions for Codex, Claude Code, and generic agents.
 - [`docs/HOST_SETUP.md`](docs/HOST_SETUP.md) — Step-by-step host configuration (`mcpServers` JSON/YAML/CLI) & full end-to-end textual walkthroughs.
 - [`docs/V1_PRD_AND_ARCHITECTURE.md`](docs/V1_PRD_AND_ARCHITECTURE.md) — Full product requirements and v1.0 architecture specification.
 - [`config.example.yaml`](config.example.yaml) — Minimal v1.0 configuration template.

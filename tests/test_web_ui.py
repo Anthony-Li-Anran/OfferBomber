@@ -114,6 +114,8 @@ def test_static_assets_four_views_and_xss_safety(web_env):
         assert view_id in html
     assert "apply-tab-email" in html
     assert "apply-tab-portal" in html
+    assert "kpi-shortlisted" in html
+    assert "shortlisted-email-queue" in html
     # Zero external CDN links in index.html
     assert not re.search(r'<script[^>]+src=["\']https?://', html, re.IGNORECASE)
     assert not re.search(r'<link[^>]+href=["\']https?://', html, re.IGNORECASE)
@@ -124,6 +126,7 @@ def test_static_assets_four_views_and_xss_safety(web_env):
     # Zero innerHTML usage anywhere in app.js
     assert "innerHTML" not in js_text
     assert "textContent" in js_text
+    assert "renderShortlistedEmailQueue" in js_text
     assert "^https?://" in js_text or "https?:\\/\\/" in js_text
 
     css = client.get("/static/styles.css")

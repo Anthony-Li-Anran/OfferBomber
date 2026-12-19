@@ -33,6 +33,7 @@ const state = {
   reviews: [],
   settings: { daily_send_limit: 30, send_interval_seconds: 8.0 },
   summary: null,
+  shortlistedEmailJobs: [],
   kanbanJobs: [],
   reviewJobs: [],
   showArchivedKanban: false,
@@ -219,6 +220,9 @@ async function loadSummary() {
     const ds = s.daily_send || {};
     document.getElementById("kpi-daily-send").textContent =
       `${ds.sent_today ?? 0} / ${ds.daily_limit ?? 30}`;
+    document.getElementById("kpi-shortlisted").textContent = String(
+      (s.stages && s.stages.SHORTLISTED) ?? 0
+    );
     document.getElementById("kpi-pending-drafts").textContent = String(s.pending_drafts ?? 0);
     document.getElementById("kpi-pending-portal").textContent = String(s.pending_portal ?? 0);
     document.getElementById("kpi-pending-reviews").textContent = String(s.pending_email_reviews ?? 0);
@@ -373,7 +377,13 @@ async function batchStageJobs(targetStage) {
       method: "POST",
       json: { job_ids: ids, stage: targetStage, note: `web_batch:${targetStage}` },
     });
-    showToast(`已将 ${res.updated} 个岗位更新为 ${targetStage}`, "success");
+    if (targetStage === "SHORTLISTED") {
+      showToast(`已将 ${res.updated} 个岗位加入「待投递」，可前往「2. 批量投递与审批台」生成草稿或投递`, "success");
+    } else if (targetStage === "ARCHIVED") {
+      showToast(`已将 ${res.updated} 个岗位移入「已归档」`, "success");
+    } else {
+      showToast(`已将 ${res.updated} 个岗位更新为 ${targetStage}`, "success");
+    }
     await Promise.all([loadJobs(), loadSummary()]);
   } catch (err) {
     showToast(`批量更新失败: ${err.message}`, "error");
@@ -409,21 +419,133 @@ function openCreateDraftModal(job) {
 
 // ---------------- View 2: 批量投递与审批台 ----------------
 
+function buildDefaultDraftPayload(job) {
+  const p = state.profile || {};
+  const defaultResume = state.resumes.find((r) => r.is_default) || state.resumes[0] || null;
+  const resumeId = job.recommended_resume_id || (defaultResume ? defaultResume.id : null);
+  const applicantName = p.name || "求职者";
+  const schoolInfo = [p.school, p.major, p.degree, p.graduation_year ? `${p.graduation_year}届` : ""]
+    .filter(Boolean)
+    .join(" / ");
+  const subject = job.email_subject_rule
+    ? `应聘${job.title} - ${applicantName}${schoolInfo ? " - " + schoolInfo : ""}`
+    : `应聘${job.title} - ${applicantName}`;
+  const introBlock = p.self_intro ? `\n\n个人简介：${p.self_intro}` : "";
+  const contactLines = [
+    p.phone ? `电话：${p.phone}` : "",
+    p.email ? `邮箱：${p.email}` : "",
+  ].filter(Boolean);
+  const footer = contactLines.length ? `\n${contactLines.join("\n")}` : "";
+  const body = `您好：\n\n我对贵司「${job.company} · ${job.title}」岗位非常感兴趣，附件为我的个人简历，期待有机会参与面试沟通！${introBlock}\n\n此致\n${applicantName}${footer}`;
+  return {
+    job_id: job.id,
+    recipient_email: (job.apply_email || "").trim(),
+    recipient_evidence: job.notes || (job.apply_email ? `岗位公开投递邮箱 (${job.apply_email})` : "JD 来源邮箱"),
+    subject,
+    body,
+    resume_id: resumeId,
+  };
+}
+
+function renderShortlistedEmailQueue() {
+  const container = document.getElementById("shortlisted-email-queue");
+  const queued = state.shortlistedEmailJobs || [];
+  if (!queued.length) {
+    container.replaceChildren();
+    return;
+  }
+
+  const batchBtn = el("button", {
+    type: "button",
+    id: "btn-batch-generate-drafts",
+    className: "btn btn-primary btn-sm",
+    text: "一键全部生成草稿",
+    onClick: async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const drafts = queued.filter((j) => (j.apply_email || "").trim()).map(buildDefaultDraftPayload);
+        if (!drafts.length) {
+          showToast("待投递队列中的岗位缺少投递邮箱，请点击单条「生成草稿」补充", "error");
+          return;
+        }
+        const res = await api("/api/applications/drafts", {
+          method: "POST",
+          json: { drafts },
+        });
+        if (res.errors && res.errors.length && !res.created_or_updated) {
+          showToast(res.errors.join("; "), "error");
+          return;
+        }
+        showToast(`已为 ${res.created_or_updated} 个待投递岗位生成邮件草稿，请预览后确认发送`, "success");
+        await Promise.all([loadApplications(), loadSummary()]);
+      } catch (err) {
+        showToast(`批量生成草稿失败: ${err.message}`, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    },
+  });
+
+  const rows = queued.map((job) =>
+    el("div", { className: "item-card-header", style: "padding:10px 0;border-top:1px solid var(--border);" }, [
+      el("div", {}, [
+        el("div", { className: "item-title", text: `${job.company} · ${job.title}` }),
+        el("div", { className: "item-meta" }, [
+          job.apply_email ? el("span", { text: `投递邮箱: ${job.apply_email}` }) : el("span", { className: "badge badge-warn", text: "需填写收件邮箱" }),
+          job.email_subject_rule ? el("span", { text: `主题要求: ${job.email_subject_rule}` }) : null,
+        ]),
+      ]),
+      el("button", {
+        type: "button",
+        className: "btn btn-secondary btn-sm",
+        text: "生成草稿",
+        onClick: () => openCreateDraftModal(job),
+      }),
+    ])
+  );
+
+  const card = el("div", { className: "card" }, [
+    el("div", { className: "section-subheader" }, [
+      el("div", {}, [
+        el("h3", { text: `已加入待投递、待生成邮件草稿 (${queued.length} 个)` }),
+        el("p", {
+          className: "muted small",
+          text: "这些岗位已成功加入待投递。可点击「一键全部生成草稿」立即生成可编辑草稿，或在聊天框让 AI 帮你撰写个性化邮件。",
+        }),
+      ]),
+      batchBtn,
+    ]),
+    ...rows,
+  ]);
+  container.replaceChildren(card);
+}
+
 async function loadApplications() {
   const status = document.getElementById("filter-app-status").value;
   const params = new URLSearchParams({ channel: "email", limit: "200" });
   if (status) params.set("status", status);
   try {
-    const [appRes, resRes, acctRes] = await Promise.all([
+    const [appRes, allAppsRes, shortlistedRes, resRes, acctRes, profRes] = await Promise.all([
       api(`/api/applications?${params.toString()}`),
+      status ? api("/api/applications?channel=email&limit=200") : Promise.resolve(null),
+      api("/api/jobs?stage=SHORTLISTED&limit=200"),
       api("/api/resumes"),
       api("/api/email/accounts"),
+      state.profile ? Promise.resolve({ profile: state.profile }) : api("/api/profile"),
     ]);
     state.applications = appRes.applications || [];
+    const allEmailApps = allAppsRes ? (allAppsRes.applications || []) : state.applications;
+    const existingEmailJobIds = new Set(allEmailApps.map((a) => a.job_id));
     state.resumes = resRes.resumes || [];
     state.accounts = acctRes.accounts || [];
+    if (profRes && profRes.profile) state.profile = profRes.profile;
+    state.shortlistedEmailJobs = (shortlistedRes.jobs || []).filter(
+      (j) => (j.channel === "email" || j.channel === "both" || Boolean(j.apply_email)) && !existingEmailJobIds.has(j.id)
+    );
     state.selectedAppIds.clear();
     document.getElementById("apps-select-all").checked = false;
+    renderShortlistedEmailQueue();
     renderApplicationsList();
   } catch (err) {
     showToast(`加载投递草稿失败: ${err.message}`, "error");
@@ -433,8 +555,12 @@ async function loadApplications() {
 function renderApplicationsList() {
   const container = document.getElementById("applications-list");
   if (!state.applications.length) {
+    if (state.shortlistedEmailJobs && state.shortlistedEmailJobs.length) {
+      container.replaceChildren();
+      return;
+    }
     container.replaceChildren(
-      el("div", { className: "card muted", text: "暂无邮件投递草稿。可在「岗位筛选库」中为岗位创建邮件草稿，或由 AI 宿主生成。" })
+      el("div", { className: "card muted", text: "暂无邮件投递草稿。可在「岗位筛选库」中勾选岗位点击「加入待投递」或直接创建草稿，也可由 AI 宿主生成。" })
     );
     return;
   }
@@ -668,7 +794,7 @@ function renderPortalChecklist(jobs) {
   const container = document.getElementById("portal-jobs-list");
   if (!jobs.length) {
     container.replaceChildren(
-      el("div", { className: "card muted", text: "暂无待网申岗位（stage=SHORTLISTED 且 channel 为 portal 或 both）。" })
+      el("div", { className: "card muted", text: "暂无需要网页网申的待投递岗位（纯邮箱投递的岗位请切换左侧「邮件批量审批」查看）。" })
     );
     return;
   }
@@ -1315,7 +1441,7 @@ function bindEvents() {
       }
       closeModal("modal-create-draft");
       showToast("邮件草稿已创建", "success");
-      await loadSummary();
+      await Promise.all([loadApplications(), loadSummary()]);
     } catch (err) {
       showToast(`创建草稿失败: ${err.message}`, "error");
     }

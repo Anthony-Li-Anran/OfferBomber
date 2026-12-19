@@ -23,6 +23,10 @@
           <strong id="kpi-daily-send">0 / 30</strong>
         </div>
         <div class="kpi-pill">
+          <span class="kpi-label">待投递</span>
+          <strong id="kpi-shortlisted">0</strong>
+        </div>
+        <div class="kpi-pill">
           <span class="kpi-label">待发草稿</span>
           <strong id="kpi-pending-drafts">0</strong>
         </div>
@@ -157,6 +161,7 @@
           </div>
 
           <div id="send-result-banner" class="banner hidden" aria-live="polite"></div>
+          <div id="shortlisted-email-queue" class="card-list"></div>
           <div id="applications-list" class="card-list"></div>
         </div>
 
@@ -484,6 +489,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js"></script>
+  <script type="module" src="/static/app.js?v=1.0.1"></script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-"""OfferBomber v1.0 MCP Server (stdio, strictly 10 tools, zero send tool).
+"""OfferBomber v1.0 MCP Server (stdio, strictly 14 tools, zero send tool).
 
 A host (WorkBuddy / DeepSeek Harness / Codex / Claude Code) owns all reasoning
 and calls these deterministic tools. OfferBomber never sends emails from MCP
@@ -63,13 +63,15 @@ def create_server(config_path: str | Path | None = None) -> FastMCP:
     mcp = FastMCP(
         "offerbomber",
         instructions=(
-            "OfferBomber v1.0 exposes 10 deterministic tools for local-first job screening, "
-            "application drafting, and status tracking. The AI host performs all JD parsing, "
-            "matching/scoring, and email drafting. MCP exposes NO email-sending tool: hosts "
-            "only create DRAFT records with explicit recipient_evidence backed by JD/source "
-            "text, and the user reviews and sends batches manually in `offerbomber ui` or "
-            "via local `offerbomber apply send`. Never ask for or store mailbox passwords/auth "
-            "codes in chat; guide the user to `offerbomber email setup` or the Web UI."
+            "OfferBomber v1.0 exposes 14 deterministic tools for proactive zero-tech "
+            "job screening, resume/profile management, application drafting, portal "
+            "tracking, and reply sync. Act proactively: whenever the user shares info, "
+            "immediately persist it via update_profile, add_resume, update_job_fields, "
+            "or create_application_drafts without making them repeat it in the Web UI. "
+            "MCP exposes NO email-sending tool: hosts only create DRAFT records with "
+            "explicit recipient_evidence, and the user reviews and sends batches "
+            "manually in `offerbomber ui`. Never ask for or store mailbox passwords/"
+            "auth codes in chat; guide the user to enter them in the Web UI."
         ),
         lifespan=lifespan,
     )
@@ -84,6 +86,50 @@ def create_server(config_path: str | Path | None = None) -> FastMCP:
         """读取个人求职资料卡与全部 PDF 简历库（含默认标记、标签及可选全文文本）。"""
         return toolkit().get_profile_and_resumes(
             include_resume_text=include_resume_text
+        )
+
+    @mcp.tool()
+    def update_profile(
+        name: str | None = None,
+        phone: str | None = None,
+        email: str | None = None,
+        school: str | None = None,
+        major: str | None = None,
+        degree: str | None = None,
+        graduation_year: str | None = None,
+        target_roles: list[str] | None = None,
+        target_cities: list[str] | None = None,
+        self_intro: str | None = None,
+        links: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """更新个人求职意向与网申快捷资料卡（支持部分字段更新）。"""
+        return toolkit().update_profile(
+            name=name,
+            phone=phone,
+            email=email,
+            school=school,
+            major=major,
+            degree=degree,
+            graduation_year=graduation_year,
+            target_roles=target_roles,
+            target_cities=target_cities,
+            self_intro=self_intro,
+            links=links,
+        )
+
+    @mcp.tool()
+    def add_resume(
+        file_path: str,
+        label: str = "",
+        tags: list[str] | None = None,
+        is_default: bool = False,
+    ) -> dict[str, Any]:
+        """将本地 PDF 简历上传入库并自动提取纯文本供岗位匹配使用。"""
+        return toolkit().add_resume(
+            file_path=file_path,
+            label=label,
+            tags=tags,
+            is_default=is_default,
         )
 
     @mcp.tool()
@@ -123,6 +169,27 @@ def create_server(config_path: str | Path | None = None) -> FastMCP:
         )
 
     @mcp.tool()
+    def update_job_fields(
+        job_id: int,
+        notes: str | None = None,
+        apply_email: str | None = None,
+        apply_url: str | None = None,
+        email_subject_rule: str | None = None,
+        location: str | None = None,
+        channel: str | None = None,
+    ) -> dict[str, Any]:
+        """更新单个岗位的备注、投递邮箱、网申链接、邮件主题格式、城市或投递渠道。"""
+        return toolkit().update_job_fields(
+            job_id=job_id,
+            notes=notes,
+            apply_email=apply_email,
+            apply_url=apply_url,
+            email_subject_rule=email_subject_rule,
+            location=location,
+            channel=channel,
+        )
+
+    @mcp.tool()
     def update_job_matches(matches: list[dict[str, Any]]) -> dict[str, Any]:
         """回写宿主模型计算的岗位匹配分（0-100）、匹配理由与推荐简历 ID。"""
         return toolkit().update_job_matches(matches=matches)
@@ -140,6 +207,19 @@ def create_server(config_path: str | Path | None = None) -> FastMCP:
     def create_application_drafts(drafts: list[dict[str, Any]]) -> dict[str, Any]:
         """创建或更新邮件投递草稿（DRAFT，绝不直接发送）。每条必须提供来自 JD/官网的 recipient_evidence。"""
         return toolkit().create_application_drafts(drafts=drafts)
+
+    @mcp.tool()
+    def mark_portal_applied(
+        job_id: int,
+        resume_id: int | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """当用户告知已完成某岗位的网申填表时，直接将其标记为已投递并记录简历与备注。"""
+        return toolkit().mark_portal_applied(
+            job_id=job_id,
+            resume_id=resume_id,
+            note=note,
+        )
 
     @mcp.tool()
     def list_applications(

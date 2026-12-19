@@ -1,7 +1,7 @@
-"""MCP server tests for OfferBomber v1.0 (10 tools, zero send tool).
+"""MCP server tests for OfferBomber v1.0 (14 tools, zero send tool).
 
 - Protocol tests: real MCP stdio subprocess handshake + tools/list + tools/call.
-- Toolkit tests: all 10 tools tested directly against an isolated DB.
+- Toolkit tests: all 14 tools tested directly against an isolated DB.
 """
 
 from __future__ import annotations
@@ -119,8 +119,9 @@ def _extract_json(call_result) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_real_stdio_protocol_handshake_exact_10_tools_and_calls(stdio_config: Path, tmp_path: Path):
-    """Real MCP stdio subprocess: handshake + exact 10 tools + tools/call end-to-end."""
+async def test_real_stdio_protocol_handshake_exact_14_tools_and_calls(stdio_config: Path, tmp_path: Path):
+    """Real MCP stdio subprocess: handshake + exact 14 tools + tools/call end-to-end."""
+    pdf_path = _make_pdf(tmp_path / "stdio_resume.pdf", "Stdio Python Go Backend Resume 2026")
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "offerbomber.integrations.mcp.server"],
@@ -137,15 +138,48 @@ async def test_real_stdio_protocol_handshake_exact_10_tools_and_calls(stdio_conf
 
             tools_resp = await session.list_tools()
             tool_names = [t.name for t in tools_resp.tools]
-            assert len(tool_names) == 10
+            assert len(tool_names) == 14
             assert set(tool_names) == set(TOOL_NAMES)
             # Confirm no send tool is exposed
             assert all("send" not in name for name in tool_names)
 
-            # 1. get_profile_and_resumes
+            # 1. update_profile
+            upd_prof = _extract_json(
+                await session.call_tool(
+                    "update_profile",
+                    {
+                        "name": "陈同学",
+                        "school": "复旦大学",
+                        "target_roles": ["后端实习生"],
+                        "target_cities": ["上海", "北京"],
+                    },
+                )
+            )
+            assert upd_prof["ok"] is True
+            assert upd_prof["profile"]["name"] == "陈同学"
+            assert upd_prof["profile"]["target_cities"] == ["上海", "北京"]
+
+            # 2. add_resume
+            added_res = _extract_json(
+                await session.call_tool(
+                    "add_resume",
+                    {
+                        "file_path": str(pdf_path),
+                        "label": "后端主简历",
+                        "tags": ["Python", "Go"],
+                        "is_default": True,
+                    },
+                )
+            )
+            assert added_res["ok"] is True
+            assert added_res["resume"]["label"] == "后端主简历"
+            assert "Backend" in added_res["resume"]["extracted_text"]
+
+            # 3. get_profile_and_resumes
             prof = _extract_json(await session.call_tool("get_profile_and_resumes", {}))
             assert prof["ok"] is True
-            assert "profile" in prof and "resumes" in prof
+            assert prof["profile"]["name"] == "陈同学"
+            assert len(prof["resumes"]) == 1
 
             # 2. import_jobs
             imp = _extract_json(
@@ -170,6 +204,17 @@ async def test_real_stdio_protocol_handshake_exact_10_tools_and_calls(stdio_conf
             # 3. list_jobs
             listed = _extract_json(await session.call_tool("list_jobs", {"query": "字节"}))
             assert listed["ok"] is True and listed["total"] == 1
+
+            # update_job_fields
+            patched = _extract_json(
+                await session.call_tool(
+                    "update_job_fields",
+                    {"job_id": job_id, "notes": "优先投递", "apply_url": "https://jobs.bytedance.com/1"},
+                )
+            )
+            assert patched["ok"] is True
+            assert patched["job"]["notes"] == "优先投递"
+            assert patched["job"]["channel"] == "both"
 
             # 4. update_job_matches
             matched = _extract_json(
@@ -216,6 +261,32 @@ async def test_real_stdio_protocol_handshake_exact_10_tools_and_calls(stdio_conf
             )
             assert drafted["ok"] is True and drafted["created_or_updated"] == 1
 
+            # mark_portal_applied on a second portal job
+            portal_imp = _extract_json(
+                await session.call_tool(
+                    "import_jobs",
+                    {
+                        "jobs": [
+                            {
+                                "company": "美团",
+                                "title": "算法实习生",
+                                "location": "上海",
+                                "apply_url": "https://zhaopin.meituan.com/1",
+                            }
+                        ]
+                    },
+                )
+            )
+            portal_job_id = portal_imp["job_ids"][0]
+            portal_done = _extract_json(
+                await session.call_tool(
+                    "mark_portal_applied",
+                    {"job_id": portal_job_id, "note": "官网已提交"},
+                )
+            )
+            assert portal_done["ok"] is True
+            assert portal_done["job_stage"] == "APPLIED"
+
             # 7. list_applications
             apps = _extract_json(
                 await session.call_tool("list_applications", {"status": "DRAFT"})
@@ -243,7 +314,7 @@ async def test_real_stdio_protocol_handshake_exact_10_tools_and_calls(stdio_conf
 
 
 @pytest.mark.asyncio
-async def test_mcp_all_10_tools_have_valid_input_schemas(stdio_config: Path, tmp_path: Path):
+async def test_mcp_all_14_tools_have_valid_input_schemas(stdio_config: Path, tmp_path: Path):
     """Every tool must declare a JSON Schema object contract with expected parameters."""
     params = StdioServerParameters(
         command=sys.executable,
@@ -265,6 +336,9 @@ async def test_mcp_all_10_tools_have_valid_input_schemas(stdio_config: Path, tmp
                 assert tool.inputSchema["type"] == "object", f"{name} schema not object"
                 assert "properties" in tool.inputSchema
 
+            assert "file_path" in by_name["add_resume"].inputSchema.get("required", [])
+            assert "job_id" in by_name["update_job_fields"].inputSchema.get("required", [])
+            assert "job_id" in by_name["mark_portal_applied"].inputSchema.get("required", [])
             assert "matches" in by_name["update_job_matches"].inputSchema.get("required", [])
             assert "job_ids" in by_name["update_job_stage"].inputSchema.get("required", [])
             assert "stage" in by_name["update_job_stage"].inputSchema.get("required", [])
@@ -276,7 +350,7 @@ async def test_mcp_all_10_tools_have_valid_input_schemas(stdio_config: Path, tmp
 # ---------------------------------------------------------------- toolkit level
 
 
-def test_toolkit_profile_and_resumes(toolkit: McpToolkit):
+def test_toolkit_profile_and_resumes(toolkit: McpToolkit, tmp_path: Path):
     full = toolkit.get_profile_and_resumes(include_resume_text=True)
     assert full["ok"] is True
     assert full["profile"]["name"] == "林小满"
@@ -286,6 +360,29 @@ def test_toolkit_profile_and_resumes(toolkit: McpToolkit):
     compact = toolkit.get_profile_and_resumes(include_resume_text=False)
     assert compact["ok"] is True
     assert "extracted_text" not in compact["resumes"][0]
+
+    upd = toolkit.update_profile(
+        target_cities=["北京", "深圳"],
+        links={"github": "https://github.com/linxm"},
+    )
+    assert upd["ok"] is True
+    assert upd["profile"]["name"] == "林小满"
+    assert upd["profile"]["target_cities"] == ["北京", "深圳"]
+    assert upd["profile"]["links"] == {"github": "https://github.com/linxm"}
+
+    pdf2 = _make_pdf(tmp_path / "algo_cv.pdf", "PyTorch LLM Training Intern 2026")
+    added = toolkit.add_resume(str(pdf2), label="算法实习版", tags=["PyTorch"], is_default=True)
+    assert added["ok"] is True
+    assert added["resume"]["label"] == "算法实习版"
+    assert added["resume"]["is_default"] is True
+
+    bad_missing = toolkit.add_resume(str(tmp_path / "missing.pdf"))
+    assert bad_missing["ok"] is False and bad_missing["error"] == "not_found"
+
+    txt_file = tmp_path / "not_pdf.txt"
+    txt_file.write_text("hello", encoding="utf-8")
+    bad_ext = toolkit.add_resume(str(txt_file))
+    assert bad_ext["ok"] is False and bad_ext["error"] == "invalid_input"
 
 
 def test_toolkit_import_list_match_stage_and_drafts(toolkit: McpToolkit, tmp_path: Path):
@@ -307,6 +404,14 @@ def test_toolkit_import_list_match_stage_and_drafts(toolkit: McpToolkit, tmp_pat
 
     missing = toolkit.import_jobs(file_path=str(tmp_path / "nope.json"))
     assert missing["ok"] is False and missing["error"] == "file_not_found"
+
+    # update_job_fields & mark_portal_applied
+    jobs_res = toolkit.list_jobs(query="米哈游")
+    mihoyo_id = jobs_res["jobs"][0]["id"]
+    upd_job = toolkit.update_job_fields(mihoyo_id, notes="二次元大厂", location="上海")
+    assert upd_job["ok"] is True and upd_job["job"]["notes"] == "二次元大厂"
+    marked = toolkit.mark_portal_applied(mihoyo_id, note="官网投递完成")
+    assert marked["ok"] is True and marked["job_stage"] == "APPLIED"
 
     empty = toolkit.import_jobs()
     assert empty["ok"] is False and empty["error"] == "missing_input"

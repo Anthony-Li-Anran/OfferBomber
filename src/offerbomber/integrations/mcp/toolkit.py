@@ -2,7 +2,7 @@
 
 All intelligent reasoning (JD understanding, job matching/scoring, email drafting)
 lives in the AI host (WorkBuddy, DeepSeek Harness, Codex, Claude Code).
-OfferBomber exposes strictly 10 deterministic tools over the local SQLite database
+OfferBomber exposes strictly 14 deterministic tools over the local SQLite database
 and IMAP sync engine, with ZERO built-in LLM keys and ZERO email-sending tools.
 """
 
@@ -19,11 +19,15 @@ from ...profile.service import ProfileService
 
 TOOL_NAMES: tuple[str, ...] = (
     "get_profile_and_resumes",
+    "update_profile",
+    "add_resume",
     "import_jobs",
     "list_jobs",
+    "update_job_fields",
     "update_job_matches",
     "update_job_stage",
     "create_application_drafts",
+    "mark_portal_applied",
     "list_applications",
     "sync_inbox",
     "resolve_email_review",
@@ -77,7 +81,81 @@ class McpToolkit:
             resumes.append(entry)
         return _ok({"profile": profile, "resumes": resumes})
 
-    # 2. import_jobs
+    # 2. update_profile
+    def update_profile(
+        self,
+        name: str | None = None,
+        phone: str | None = None,
+        email: str | None = None,
+        school: str | None = None,
+        major: str | None = None,
+        degree: str | None = None,
+        graduation_year: str | None = None,
+        target_roles: list[str] | None = None,
+        target_cities: list[str] | None = None,
+        self_intro: str | None = None,
+        links: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Update the personal job-preference and portal quick-copy profile card."""
+        updates: dict[str, Any] = {}
+        raw_fields: dict[str, Any] = {
+            "name": name,
+            "phone": phone,
+            "email": email,
+            "school": school,
+            "major": major,
+            "degree": degree,
+            "graduation_year": graduation_year,
+            "target_roles": target_roles,
+            "target_cities": target_cities,
+            "self_intro": self_intro,
+            "links": links,
+        }
+        for key, value in raw_fields.items():
+            if value is not None:
+                updates[key] = value
+        try:
+            updated = (
+                self._profile.update_profile(updates)
+                if updates
+                else self._profile.get_profile()
+            )
+        except ValueError as exc:
+            return _fail("invalid_input", str(exc))
+        return _ok({"profile": updated})
+
+    # 3. add_resume
+    def add_resume(
+        self,
+        file_path: str,
+        label: str = "",
+        tags: list[str] | None = None,
+        is_default: bool = False,
+    ) -> dict[str, Any]:
+        """Upload a local PDF resume to the library and extract text via PyMuPDF."""
+        raw_path = (file_path or "").strip()
+        if not raw_path:
+            return _fail("invalid_input", "file_path is required")
+        target = Path(raw_path)
+        if not target.is_file():
+            return _fail("not_found", f"PDF file not found: {target}")
+        if target.suffix.lower() != ".pdf":
+            return _fail("invalid_input", f"resume file must be a .pdf: {target}")
+        try:
+            result = self._profile.add_resume(
+                target,
+                file_name=target.name,
+                label=label,
+                tags=tags,
+                is_default=is_default,
+            )
+        except FileNotFoundError as exc:
+            return _fail("not_found", str(exc))
+        except ValueError as exc:
+            return _fail("invalid_input", str(exc))
+        return _ok(result)
+
+    # 4. import_jobs
     def import_jobs(
         self,
         jobs: list[dict[str, Any]] | None = None,
@@ -146,7 +224,29 @@ class McpToolkit:
             offset=offset,
         )
 
-    # 4. update_job_matches
+    # 6. update_job_fields
+    def update_job_fields(
+        self,
+        job_id: int,
+        notes: str | None = None,
+        apply_email: str | None = None,
+        apply_url: str | None = None,
+        email_subject_rule: str | None = None,
+        location: str | None = None,
+        channel: str | None = None,
+    ) -> dict[str, Any]:
+        """Update job notes, apply_email, apply_url, email_subject_rule, location, or channel."""
+        return self._jobs.update_job(
+            job_id,
+            notes=notes,
+            apply_email=apply_email,
+            apply_url=apply_url,
+            email_subject_rule=email_subject_rule,
+            location=location,
+            channel=channel,
+        )
+
+    # 7. update_job_matches
     def update_job_matches(self, matches: list[dict[str, Any]]) -> dict[str, Any]:
         """Write host-computed match_score (0..100), match_reason, and recommended_resume_id."""
         if not isinstance(matches, list):
@@ -167,7 +267,7 @@ class McpToolkit:
             job_ids, stage, trigger="user", note=note
         )
 
-    # 6. create_application_drafts
+    # 9. create_application_drafts
     def create_application_drafts(
         self, drafts: list[dict[str, Any]]
     ) -> dict[str, Any]:
@@ -176,7 +276,19 @@ class McpToolkit:
             return _fail("invalid_input", "'drafts' must be a list of draft objects")
         return self._pipeline.create_drafts(drafts)
 
-    # 7. list_applications
+    # 10. mark_portal_applied
+    def mark_portal_applied(
+        self,
+        job_id: int,
+        resume_id: int | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Record a manual online-portal application and advance stage to APPLIED."""
+        return self._pipeline.mark_portal_applied(
+            job_id, resume_id=resume_id, note=note
+        )
+
+    # 11. list_applications
     def list_applications(
         self,
         status: str = "",
