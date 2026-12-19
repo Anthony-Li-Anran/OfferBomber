@@ -477,43 +477,70 @@ def test_outside_repo_init_secret_isolation_and_mcp_stdio_jsonrpc(tmp_path: Path
     finally:
         conn.close()
 
-    stdin_payload = (
-        "\n".join(
-            [
-                json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {
-                            "protocolVersion": "2024-11-05",
-                            "capabilities": {},
-                            "clientInfo": {"name": "challenger", "version": "1.0"},
-                        },
-                    }
-                ),
-                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-            ]
-        )
-        + "\n"
-    )
-    mcp_proc = subprocess.run(
+    # Keep stdin open until both initialize and tools/list responses are read;
+    # closing stdin immediately via subprocess.run(input=...) races EOF shutdown on Linux.
+    mcp_proc = subprocess.Popen(
         [*cmd_prefix, "mcp", "serve", "--config", str(work / "config.yaml")],
         cwd=str(work),
         env=env,
-        input=stdin_payload,
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
-        timeout=20,
-        check=False,
     )
-    assert mcp_proc.returncode == 0, mcp_proc.stderr
-    lines = [line for line in mcp_proc.stdout.splitlines() if line.strip()]
-    assert len(lines) >= 2
-    for line in lines:
-        assert json.loads(line).get("jsonrpc") == "2.0"
+    try:
+        assert mcp_proc.stdin is not None and mcp_proc.stdout is not None and mcp_proc.stderr is not None
+        mcp_proc.stdin.write(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "challenger", "version": "1.0"},
+                    },
+                }
+            )
+            + "\n"
+        )
+        mcp_proc.stdin.flush()
+
+        line1 = ""
+        while not line1.strip():
+            raw = mcp_proc.stdout.readline()
+            assert raw != "", f"MCP exited before initialize response: {mcp_proc.stderr.read()}"
+            line1 = raw
+        resp1 = json.loads(line1)
+        assert resp1.get("jsonrpc") == "2.0" and resp1.get("id") == 1
+
+        mcp_proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+        )
+        mcp_proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n"
+        )
+        mcp_proc.stdin.flush()
+
+        line2 = ""
+        while not line2.strip():
+            raw = mcp_proc.stdout.readline()
+            assert raw != "", f"MCP exited before tools/list response: {mcp_proc.stderr.read()}"
+            line2 = raw
+        resp2 = json.loads(line2)
+        assert resp2.get("jsonrpc") == "2.0" and resp2.get("id") == 2
+        assert "tools" in resp2.get("result", {})
+
+        mcp_proc.stdin.close()
+        stderr_out = mcp_proc.stderr.read()
+        rc = mcp_proc.wait(timeout=15)
+        assert rc == 0, stderr_out
+    finally:
+        if mcp_proc.poll() is None:
+            mcp_proc.kill()
+            mcp_proc.wait(timeout=5)
 
 
 def test_imap_sync_multitoken_references_cjk_title_injection_and_stage_guard(tmp_path: Path):
