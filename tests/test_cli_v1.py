@@ -54,8 +54,9 @@ def test_help_exposes_strictly_7_command_groups():
     res = runner.invoke(app, ["--help"])
     assert res.exit_code == 0
 
-    # Extract command names listed under Typer's Commands box
-    commands_section = res.stdout.split("Commands", 1)[-1]
+    # Extract command names listed under Typer's Commands box (strip ANSI codes in CI)
+    clean_stdout = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res.stdout)
+    commands_section = clean_stdout.split("Commands", 1)[-1]
     found = set(re.findall(r"^\s*[│|]?\s*([a-z][a-z0-9\-]*)\s{2,}", commands_section, re.MULTILINE))
     assert found == EXPECTED_CLI_GROUPS
 
