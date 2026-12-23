@@ -6,10 +6,10 @@ This guide covers connecting **WorkBuddy**, **DeepSeek Harness**, **Codex**, and
 
 OfferBomber v1.0 ships [`AGENTS.md`](../AGENTS.md), [`CLAUDE.md`](../CLAUDE.md), and [`SKILL.md`](../SKILL.md) in the repository root so **WorkBuddy**, **DeepSeek Harness**, **Codex**, and **Claude Code** automatically know how to install and configure everything without asking non-technical users to run shell commands.
 
-Once the repo is opened in your AI host, the user simply says:
-> *“帮我把 OfferBomber 配置好，打开网页看板并带我开始找工作/实习。”*
+Once the repo is cloned or opened in your AI host, the user simply says:
+> *“请帮我把 https://github.com/Anthony-Li-Anran/OfferBomber 下载到本地，先阅读项目里的 `SKILL.md`，按里面的全自动配置流程帮我装好并启动 OfferBomber 本地网页看板，然后一步步带我开始找工作/实习。”*
 
-The host automatically checks/installs Python 3.12+, runs `offerbomber init --json`, starts `offerbomber ui --no-browser` in the background (`http://127.0.0.1:8765`), collects the user's PDF resume paths and profile preferences in conversation (`add_resume` + `update_profile` or CLI equivalents), and directs them to the opened Web UI only for entering their mailbox authorization code (**个人中心**) and confirming batch email sends (**批量投递与审批台**).
+The host automatically checks/provisions Python 3.12+ (via `uv` if missing, with Tsinghua PyPI mirror fallback), runs `offerbomber init --json`, starts detached `offerbomber ui --background --no-browser --json` (`http://127.0.0.1:8765`, surviving host command exit), collects the user's PDF resume paths and profile preferences in conversation (`add_resume` + `update_profile` or CLI equivalents), and directs them to the opened Web UI only for entering their mailbox authorization code (**个人中心**) and confirming batch email sends (**批量投递与审批台**). Use `offerbomber ui --status --json` to check or `offerbomber ui --stop --json` to stop.
 
 ---
 
@@ -174,8 +174,8 @@ Because OfferBomber v1.0 pairs conversational AI hosts with a local zero-Node.js
 
 ### Phase 1: Onboarding (Zero-Command Auto-Setup, Multi-Resume PDFs, Profile Card & Mailbox)
 
-1. **AI host initializes the local workspace & launches the Web dashboard automatically**:
-   - The host installs OfferBomber if needed, runs `offerbomber init --json`, and launches `offerbomber ui --no-browser` in the background (`http://127.0.0.1:8765`, bound strictly to localhost).
+1. **AI host initializes the local workspace & launches the detached Web dashboard automatically**:
+   - The host installs OfferBomber if needed (via `uv` + Tsinghua mirror fallback), runs `offerbomber init --json`, and launches `offerbomber ui --background --no-browser --json` (`http://127.0.0.1:8765`, bound strictly to localhost and detached so it stays alive after the command finishes).
 2. **Share PDF resumes & job preferences in chat (or upload directly in View 4: 个人中心)**:
    - In conversation, the user drops PDF file paths (e.g., `后端实习_字节版.pdf`, `AI算法实习_通用版.pdf`) and shares target roles/cities/education; the AI host saves them immediately via `add_resume` + `update_profile` (or `offerbomber resume add` + `offerbomber resume profile`).
    - OfferBomber extracts PDF text via PyMuPDF and deduplicates by SHA-256 (scanned image-only PDFs surface an explicit warning). Users can also inspect or edit everything anytime in **个人中心**.

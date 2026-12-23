@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import os
+import signal
 import socket
+import subprocess
 import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Annotated, Any
@@ -187,16 +193,289 @@ def _pick_available_port(host: str, preferred_port: int) -> int:
         return int(sock.getsockname()[1])
 
 
+def _ui_state_path(ctx: AppContext) -> Path:
+    return Path(ctx.settings.storage.db_path).parent / "ui_server.json"
+
+
+def _ui_log_path(ctx: AppContext) -> Path:
+    return Path(ctx.settings.storage.db_path).parent / "ui_server.log"
+
+
+def _probe_ui_health(url: str, timeout: float = 1.0) -> bool:
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/api/health", timeout=timeout) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+            return bool(isinstance(data, dict) and data.get("ok") is True)
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        process_query_limited_info = 0x1000
+        still_active = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(process_query_limited_info, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:
+                return False
+            return exit_code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _terminate_pid(pid: int) -> bool:
+    if not _pid_alive(pid):
+        return False
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    else:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(int(pid), signal.SIGTERM)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    if os.name != "nt" and _pid_alive(pid):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(int(pid), signal.SIGKILL)
+        deadline_kill = time.monotonic() + 1.0
+        while time.monotonic() < deadline_kill and _pid_alive(pid):
+            time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def _read_ui_state(state_path: Path) -> dict[str, Any] | None:
+    if not state_path.is_file():
+        return None
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_ui_state(state_path: Path, data: dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 @app.command()
 def ui(
     config: ConfigOption = None,
     host: Annotated[str | None, typer.Option("--host", help="Bind host (default from config: 127.0.0.1)")] = None,
     port: Annotated[int | None, typer.Option("--port", min=1, max=65535, help="Bind port (default from config: 8765)")] = None,
     no_browser: Annotated[bool, typer.Option("--no-browser", help="Do not open browser automatically")] = False,
+    background: Annotated[
+        bool,
+        typer.Option(
+            "--background",
+            "--daemon",
+            help="Start Web UI detached in the background and return once healthy",
+        ),
+    ] = False,
+    stop: Annotated[
+        bool,
+        typer.Option("--stop", help="Stop the background Web UI server for this workspace"),
+    ] = False,
+    status: Annotated[
+        bool,
+        typer.Option("--status", help="Check whether the background Web UI server is running"),
+    ] = False,
+    as_json: JsonOption = False,
 ) -> None:
     """Launch the local OfferBomber Web dashboard (default http://127.0.0.1:8765)."""
-    ctx = _require_config(config)
+    if sum([background, stop, status]) > 1:
+        _emit_error("invalid_input", "use only one of --background, --stop, or --status", as_json=as_json)
+
+    cfg_path = (config if config is not None else _default_config_path()).resolve()
+    ctx = _require_config(config, as_json=as_json)
     try:
+        state_path = _ui_state_path(ctx)
+        log_path = _ui_log_path(ctx)
+
+        if status:
+            state = _read_ui_state(state_path)
+            pid = int(state.get("pid", 0)) if state else 0
+            url = str(state.get("url", "")) if state else ""
+            if state and pid > 0 and url and _pid_alive(pid) and _probe_ui_health(url):
+                payload = {
+                    "ok": True,
+                    "running": True,
+                    "url": url,
+                    "pid": pid,
+                    "log_path": str(state.get("log_path", log_path)),
+                }
+                if as_json:
+                    _echo_json(payload)
+                else:
+                    typer.echo(f"OfferBomber Web UI is running at {url} (PID {pid})")
+                return
+            if state_path.exists():
+                state_path.unlink(missing_ok=True)
+            payload = {"ok": True, "running": False, "url": ""}
+            if as_json:
+                _echo_json(payload)
+            else:
+                typer.echo("OfferBomber Web UI is not running.")
+            return
+
+        if stop:
+            state = _read_ui_state(state_path)
+            pid = int(state.get("pid", 0)) if state else 0
+            if state and pid > 0 and _pid_alive(pid):
+                _terminate_pid(pid)
+                state_path.unlink(missing_ok=True)
+                payload = {"ok": True, "stopped": True, "pid": pid}
+                if as_json:
+                    _echo_json(payload)
+                else:
+                    typer.echo(f"Stopped OfferBomber Web UI (PID {pid}).")
+                return
+            if state_path.exists():
+                state_path.unlink(missing_ok=True)
+            payload = {
+                "ok": True,
+                "stopped": False,
+                "message": "OfferBomber Web UI is not running",
+            }
+            if as_json:
+                _echo_json(payload)
+            else:
+                typer.echo("OfferBomber Web UI is not running.")
+            return
+
+        if background:
+            existing = _read_ui_state(state_path)
+            ex_pid = int(existing.get("pid", 0)) if existing else 0
+            ex_url = str(existing.get("url", "")) if existing else ""
+            if existing and ex_pid > 0 and ex_url and _pid_alive(ex_pid) and _probe_ui_health(ex_url):
+                if not no_browser:
+                    webbrowser.open(ex_url)
+                payload = {
+                    "ok": True,
+                    "running": True,
+                    "already_running": True,
+                    "url": ex_url,
+                    "pid": ex_pid,
+                    "log_path": str(existing.get("log_path", log_path)),
+                }
+                if as_json:
+                    _echo_json(payload)
+                else:
+                    typer.echo(f"OfferBomber Web UI is already running at {ex_url} (PID {ex_pid})")
+                return
+
+            resolved_host = host if host is not None else ctx.settings.app.ui_host
+            resolved_port = (
+                port
+                if port is not None
+                else _pick_available_port(resolved_host, ctx.settings.app.ui_port)
+            )
+            browse_host = "127.0.0.1" if resolved_host in {"0.0.0.0", "::"} else resolved_host
+            url = f"http://{browse_host}:{resolved_port}"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "offerbomber",
+                "ui",
+                "--config",
+                str(cfg_path),
+                "--host",
+                resolved_host,
+                "--port",
+                str(resolved_port),
+                "--no-browser",
+            ]
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(cfg_path.parent),
+                "stdin": subprocess.DEVNULL,
+                "close_fds": True,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+
+            with log_path.open("w", encoding="utf-8") as log_file:
+                proc = subprocess.Popen(cmd, stdout=log_file, stderr=log_file, **popen_kwargs)
+
+            deadline = time.monotonic() + 15.0
+            healthy = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                if _probe_ui_health(url, timeout=0.6):
+                    healthy = True
+                    break
+                time.sleep(0.2)
+
+            if not healthy:
+                if _pid_alive(proc.pid):
+                    _terminate_pid(proc.pid)
+                tail = ""
+                with contextlib.suppress(OSError):
+                    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    tail = "\n".join(lines[-15:])
+                _emit_error(
+                    "ui_start_failed",
+                    f"Web UI failed to start at {url}" + (f": {tail}" if tail else ""),
+                    as_json=as_json,
+                )
+
+            _write_ui_state(
+                state_path,
+                {
+                    "pid": proc.pid,
+                    "host": resolved_host,
+                    "port": resolved_port,
+                    "url": url,
+                    "config_path": str(cfg_path),
+                    "log_path": str(log_path),
+                },
+            )
+            if not no_browser:
+                webbrowser.open(url)
+            payload = {
+                "ok": True,
+                "running": True,
+                "already_running": False,
+                "url": url,
+                "pid": proc.pid,
+                "log_path": str(log_path),
+            }
+            if as_json:
+                _echo_json(payload)
+            else:
+                typer.echo(f"OfferBomber Web UI started in background at {url} (PID {proc.pid})")
+            return
+
         import uvicorn
 
         from offerbomber.web.server import create_web_app

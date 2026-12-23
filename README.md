@@ -1,52 +1,74 @@
 # OfferBomber v1.0
 
-**Local-First, All-in-One Domestic Job & Internship Screening, Batch Application, and Status Management System.**
+**零门槛、本地优先、一站式的国内求职与实习批量筛选、投递和进度管理系统。**  
+*Local-First, All-in-One Domestic Job & Internship Screening, Batch Application, and Status Management System.*
 
-OfferBomber v1.0 is built for students and job seekers targeting domestic full-time and internship roles (校园招聘 / 实习内推 / 社招直投). Instead of forcing heavy backend pipelines, extra LLM API keys, or Node.js build toolchains, OfferBomber pairs your existing AI host (**WorkBuddy / DeepSeek Harness / Codex / Claude Code**) with a fast, deterministic Python + SQLite engine and a built-in zero-build Web dashboard (`offerbomber ui`).
-
----
-
-## Why OfferBomber v1.0?
-
-- **Local-First & Zero Extra LLM API Key**: OfferBomber contains zero built-in LLM adapters or API key configs. Your AI host handles web search, raw post parsing, JD-vs-resume scoring, and personalized email drafting via `SKILL.md`, `--json` CLI, or stdio MCP.
-- **Zero Node.js Build Step**: `pip install -e .` installs everything—including a pure-Python FastAPI/Uvicorn Web dashboard (`HTML + vanilla ES6 JS + CSS`) served on `127.0.0.1`.
-- **Domestic Job & Internship All-in-One**:
-  - **Dual-Channel Ingestion**: Import from AI host web searches, CSV/JSON campus spreadsheets, or raw Nowcoder/Xiaohongshu/WeChat referral posts with Unicode/Chinese-safe deduplication.
-  - **Multi-Resume PDF Library**: Upload 1–N tailored PDF resumes (`PyMuPDF` text extraction) so the host matches each JD to the best resume.
-  - **Email Direct-Apply + Semi-Auto Portal Checklist**: Batch-draft personalized emails with evidence-verified recipients alongside a quick-copy Profile Card for online portals.
-- **Batch Human Confirmation & Anti-Duplicate Send**:
-  - MCP exposes **no** email-sending tool—hosts only write `DRAFT` records.
-  - Batch sending requires explicit human confirmation, blocks duplicate `(job_id, recipient_email)` sends (`uq_app_active_job_recipient`), enforces `daily_send_limit`, and paces SMTP deliveries with randomized `send_interval_seconds` jitter.
-- **Keyring / `0600` Credential Safety**: Mailbox authorization codes (`QQ`, `163`, `126`, `139`, `189`, `Outlook`, or custom IMAP/SMTP) are stored exclusively in the OS Keyring or a `0600`-protected credential file—never in `config.yaml`, SQLite, logs, or MCP output.
+找工作和实习时，不用再一个一个复制粘贴、记 Excel、翻邮箱漏看面试通知。把你平时就在用的 AI 助手（**WorkBuddy / DeepSeek Harness / Codex / Claude Code**）和 OfferBomber 的本地网页看板连在一起：**脏活累活在聊天框里交给 AI，批量勾选、审批发邮件、看进度看板在浏览器里一键完成。**
 
 ---
 
-## Architecture Overview
+## 10 秒零门槛开用（完全不懂技术也能用）
+
+不需要懂 Python，不需要装 Node.js，也不需要自己敲任何命令行。  
+打开你正在用的 **WorkBuddy / DeepSeek Harness / Codex / Claude Code**，直接复制发送下面这一句话：
+
+> **请帮我把 https://github.com/Anthony-Li-Anran/OfferBomber 下载到本地，先阅读项目里的 `SKILL.md`，按里面的全自动配置流程帮我装好并启动 OfferBomber 本地网页看板，然后一步步带我开始找工作/实习。**
+
+AI 助手会读取项目内置的 [`SKILL.md`](SKILL.md)、[`AGENTS.md`](AGENTS.md) 与 [`CLAUDE.md`](CLAUDE.md)，自动完成：
+- 检查并准备 Python 3.12+ 环境（缺失时自动通过 `uv` 补齐，国内网络自动切换清华源）
+- 初始化本地数据库并**脱离终端独立后台启动**网页看板（`http://127.0.0.1:8765`）
+- 聊天收集你的 PDF 简历与求职意向并自动入库、填好资料卡
+
+### 完整求职只要 4 步
+
+1. **把简历发给 AI，邮箱授权码只在本地网页填**  
+   直接把你的 1～N 份 PDF 简历发进聊天框（不同方向各一份也没问题），AI 自动提取内容、填好资料卡；如需批量发邮件或自动同步回信，只需在打开的网页「个人中心」里填一次邮箱客户端授权码（**绝不发进聊天框**）。
+2. **搜岗 / 丢内推帖，自动中文去重 + 对照简历打分**  
+   对 AI 说“帮我找上海后端/私募/产品实习”，或者直接把牛客、小红书、公众号内推帖和校招表丢给它，AI 会自动去重入库、区分邮箱直投/官网网申，并按你的简历打出 0～100 匹配分与推荐理由。
+3. **双渠道批量投递（不经你点头绝不偷发）**  
+   - **邮箱直投**：AI 严格按各家规定的邮件标题格式和你的真实经历批量写好邮件草稿；你在网页「批量投递与审批台」预览/微调后，勾选点 **「确认批量发送」**，自动限速、防风控、拦截重复投递。
+   - **网申半自动清单**：官网/牛客/Boss/实习僧等网申岗集中展示，旁边自带「网申快捷资料卡」一键复制姓名/学校/电话/链接/自我介绍，投完一键标记已投递。
+4. **全流程状态看板 + 一键同步邮箱回信**  
+   从「待筛选 → 待投递 → 已投递 → 笔试/测评 → 面试 → Offer / 已结束」一目了然；点一下「一键同步邮箱回信」，自动拉取新邮件并识别笔面试/拒信/Offer，高置信度自动关联，拿不准的放进「待人工确认回信区」。
+
+---
+
+## 核心亮点与安全底线
+
+- **零额外大模型 API Key**：仓库内置 **0** 个大模型调用适配层，所有理解、打分和写邮件草稿全部复用你自己的 AI 宿主能力。
+- **零 Node.js 前端构建**：纯 Python 单包分发，内置原生 HTML/CSS/JS 单页看板，默认只绑定本机 `127.0.0.1`。
+- **绝不偷发邮件**：MCP 接口**不暴露任何发信工具**；AI 只能生成 `DRAFT` 草稿（且必须附带来自 JD/官网的收件邮箱证据），必须由用户在网页或本地终端明确确认后才发送，并通过 `uq_app_active_job_recipient` 唯一索引防止重复投递。
+- **隐私与凭据安全**：简历、岗位、投递记录全部保存在你自己的 `.offerbomber/offerbomber.db`；邮箱授权码只保存在系统 Keyring 或 `0600` 权限受保护的本地文件中，**绝不写入 `config.yaml`、SQLite、日志或聊天记录**。
+- **国内常用邮箱开箱即用**：内置 `QQ/Foxmail`、`163`、`126`、`139`、`189`、`Outlook` 预设参数及自定义 IMAP/SMTP 支持。
+
+---
+
+## 系统架构
 
 ```mermaid
 flowchart TB
-    subgraph Host["AI Host Layer (Zero Extra API Key)"]
+    subgraph Host["AI 宿主层（零额外 API Key）"]
         H["WorkBuddy / DeepSeek Harness / Codex / Claude Code"]
         S["SKILL.md / AGENTS.md / CLAUDE.md"]
-        M["Stdio MCP Server (14 Tools)"]
+        M["Stdio MCP Server（14 个工具，无发信工具）"]
     end
 
-    subgraph Interface["Local Interface Layer"]
-        CLI["Typer CLI (7 Groups, --json)"]
-        UI["Built-in Web Dashboard (offerbomber ui, 127.0.0.1)"]
+    subgraph Interface["本地交互层"]
+        CLI["Typer CLI（7 组命令，全 --json，支持后台守护启停）"]
+        UI["内置零 Node.js Web 看板（offerbomber ui --background）"]
     end
 
-    subgraph Engine["Deterministic Python Engine"]
-        Resumes["Multi-PDF Resume Library (PyMuPDF)"]
-        Jobs["Job Store & Chinese-Safe Dedup"]
-        Apply["Batch Draft / Approval / Rate-Limited Send"]
-        Sync["Incremental IMAP Sync & Bilingual Classifier"]
+    subgraph Engine["确定性 Python 引擎"]
+        Resumes["多份 PDF 简历库（PyMuPDF 提取）"]
+        Jobs["岗位库与中文安全去重"]
+        Apply["草稿 / 人工审批 / 限速防重发信"]
+        Sync["IMAP 增量同步与中英回信分类"]
     end
 
-    subgraph Storage["Local Storage & Credentials"]
-        DB[("SQLite (8 Core Tables + Alembic)")]
-        Creds["OS Keyring / 0600 Credential File"]
-        Mail["IMAP / SMTP (QQ, 163, 126, 139, 189, Outlook, Custom)"]
+    subgraph Storage["本地存储与密钥"]
+        DB[("SQLite（8 张核心表 + Alembic）")]
+        Creds["OS Keyring / 0600 本地凭据文件"]
+        Mail["IMAP / SMTP（QQ / 163 / 126 / 139 / 189 / Outlook / 自定义）"]
     end
 
     H --> S
@@ -64,136 +86,84 @@ flowchart TB
 
 ---
 
-## Quickstart
+## 本地网页看板 4 大视图（`http://127.0.0.1:8765`）
 
-### 零门槛上手（不懂技术也能用）
+1. **岗位筛选库**：批量导入 JSON/CSV/文本岗位，按阶段、投递渠道、城市、最低匹配分和关键词过滤，查看匹配分/推荐理由/推荐简历，批量加入「待投递」或「已归档」。
+2. **批量投递与审批台**：
+   - *Tab A · 邮件批量审批*：顶部直接展示已加入待投递、尚待写草稿的岗位（支持一键全部生成草稿），下方在线预览/编辑收件人、来源证据、主题、正文和附件 PDF，勾选后 **「确认批量发送」**。
+   - *Tab B · 网申半自动清单*：待网申岗位集中展示，一键打开链接、复制推荐简历路径、右侧常驻快捷资料卡一键复制字段、点击「标记已投递」。
+3. **投递进度看板**：按阶段追踪全部申请并查看状态流转时间线，支持 **「一键同步邮箱回信」** 和 **「待人工确认回信区」**。
+4. **个人中心与邮箱设置**：上传/预览/管理多份 PDF 简历，编辑求职偏好与快捷资料卡，配置国内邮箱授权码并一键测试连通性，调整每日发信上限与发送间隔。
 
-不需要懂 Python，也不需要自己敲任何终端命令。直接打开你的 AI 宿主（**WorkBuddy / DeepSeek Harness / Codex / Claude Code**），把本项目拉取或打开到本地工作区后，发给它这一句话：
+---
 
-> **“请帮我把这个项目安装到本地并自动配置好 OfferBomber，帮我打开网页看板，然后一步步带我开始找工作/实习。”**
+## 开发者参考（手动安装与接口）
 
-项目内置的 [`SKILL.md`](SKILL.md)、[`AGENTS.md`](AGENTS.md) 与 [`CLAUDE.md`](CLAUDE.md) 会指导 AI 自动完成环境检查、安装、初始化、后台启动本地网页看板（`http://127.0.0.1:8765`），并通过聊天帮你导入 PDF 简历和求职资料卡。你唯一需要自己在网页里操作的只有两件事：
-1. 在打开的网页「个人中心」填写邮箱客户端授权码（安全起见绝不发在聊天里）；
-2. 在「批量投递与审批台」预览后点击「确认批量发送」。
-
-### 开发者手动安装（可选）
-
-Requires **Python 3.12+** (no Node.js, no Docker, no external database required).
+### 手动安装（可选，需要 Python 3.12+）
 
 ```bash
-# 1. Create and activate a virtual environment (or conda env)
+git clone https://github.com/Anthony-Li-Anran/OfferBomber.git
+cd OfferBomber
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
-
-# 2. Install OfferBomber (zero Node.js build step)
-pip install -e .
-
-# 3. Initialize config.yaml, .offerbomber/resumes/, and the 8-table SQLite DB
+pip install -e .                   # 国内网络慢可加: -i https://pypi.tuna.tsinghua.edu.cn/simple
 offerbomber init
-
-# 4. Launch the local Web dashboard (binds 127.0.0.1:8765 and opens browser)
-offerbomber ui
+offerbomber ui --background --json # 脱离终端后台启动；关闭用: offerbomber ui --stop
 ```
 
-For development and running tests:
+运行测试与代码检查：
 
 ```bash
 pip install -e ".[dev]"
+ruff check src tests
 pytest -q
 ```
 
----
+### CLI 命令树（7 组，均支持 `--config` 与 `--json`）
 
-## Built-in Web Dashboard (`offerbomber ui`) — 4 Views
-
-Running `offerbomber ui` starts a local FastAPI server strictly bound to `127.0.0.1` by default:
-
-1. **岗位筛选库 (Job Screening Library)**
-   - Import jobs via JSON, CSV, or pasted raw text.
-   - Filter by stage (`NEW` / all), channel (`email` / `portal` / `both`), city, minimum `match_score`, and keyword.
-   - Inspect host-written `match_score`, `match_reason`, and recommended PDF resume, then bulk-move selected rows to `SHORTLISTED` or `ARCHIVED`.
-2. **批量投递与审批台 (Batch Approval & Portal Checklist)**
-   - **Tab A — 邮件批量审批**: Preview recipient address + `recipient_evidence` badge, edit `recipient_email`/`subject`/`body` inline, switch attached PDF resume, resolve any `UNKNOWN_DELIVERY` items, and check rows for **「确认批量发送」** with live daily-quota and rate-limit progress.
-   - **Tab B — 网申半自动清单**: View `SHORTLISTED` portal jobs with one-click portal URL open, recommended resume path copy, **「标记已投递」**, and a sticky **网申快捷资料卡** (one-click copy for name, phone, email, school/major/degree/graduation year, links, and self-intro).
-3. **投递进度看板 (Status Kanban + Inbox Sync)**
-   - Track jobs across `SHORTLISTED` → `APPLIED` → `ASSESSMENT` → `INTERVIEW` → `OFFER` / `REJECTED` (plus `ARCHIVED` toggle) with full `status_events` timeline history.
-   - Click **「一键同步邮箱回信」** to fetch new replies incrementally via IMAP UID/UIDVALIDITY, auto-link high-confidence matches, and inspect uncertain/unmatched replies in **待人工确认回信区**.
-4. **个人中心 (Profile / Resumes / Email Settings)**
-   - Upload 1–N PDF resumes (`PyMuPDF` text preview, tags, default selection, delete).
-   - Edit personal job preferences and the portal quick-copy profile card.
-   - Configure domestic mailboxes with preset auto-detection (`qq`, `163`, `126`, `139`, `189`, `outlook`, `custom`), run `doctor` connectivity probes, and tune `daily_send_limit` / `send_interval_seconds`.
-
----
-
-## CLI Reference (7 Command Groups)
-
-Every command supports `--config PATH` (defaults to `./config.yaml`), and data/action commands support `--json`:
-
-| Group | Subcommands | Description |
+| 命令组 | 子命令 | 说明 |
 |---|---|---|
-| `offerbomber init` | *(top-level)* | Create `config.yaml`, initialize `.offerbomber/`, run Alembic `upgrade head`, and seed default settings. |
-| `offerbomber ui` | *(top-level)* | Start the local zero-Node.js Web UI (`--host 127.0.0.1`, `--port 8765`, `--no-browser`). |
-| `offerbomber resume` | `add`, `list`, `show`, `delete`, `set-default`, `profile` | Upload PDF resumes (PyMuPDF text extraction & SHA-256 dedup), manage tags/default, and view/update the profile quick-copy card. |
-| `offerbomber jobs` | `import`, `list`, `show`, `score`, `stage` | Import JSON/CSV/text jobs, Chinese-safe dedup, inspect details, write match scores, transition stages. |
-| `offerbomber apply` | `draft`, `list`, `send`, `mark-portal` | Create/inspect `DRAFT` applications, confirm & rate-limit send (`--yes`), or mark portal applications done. |
-| `offerbomber email` | `setup`, `list`, `doctor`, `sync`, `disconnect` | Guided mailbox setup (Keyring / `0600` file), live IMAP/SMTP diagnostics, incremental sync, disconnect. |
-| `offerbomber mcp` | `serve` | Run the 14-tool stdio MCP server (`OFFERBOMBER_MCP_CONFIG`). |
+| `offerbomber init` | *(顶层)* | 创建 `config.yaml`、`.offerbomber/resumes/` 与 8 表 SQLite 数据库。 |
+| `offerbomber ui` | `--background` / `--status` / `--stop` / `--port` / `--no-browser` | 启停本地 Web 看板（默认仅绑定 `127.0.0.1:8765`，`--background` 脱离终端保活并等待健康检查）。 |
+| `offerbomber resume` | `add`, `list`, `show`, `delete`, `set-default`, `profile` | 管理 1～N 份 PDF 简历（PyMuPDF 文本提取与 SHA-256 去重）及个人资料卡。 |
+| `offerbomber jobs` | `import`, `list`, `show`, `score`, `stage` | 导入岗位、中文安全去重、回写匹配分/推荐理由/推荐简历、批量流转阶段。 |
+| `offerbomber apply` | `draft`, `list`, `send`, `mark-portal` | 创建/查询邮件草稿、人工确认限速发信（`--yes`）、标记网申已完成。 |
+| `offerbomber email` | `setup`, `list`, `doctor`, `sync`, `disconnect` | 邮箱预设配置（Keyring / `0600` 文件）、连通性探测、增量 IMAP 同步与解绑。 |
+| `offerbomber mcp` | `serve` | 启动 14 工具 stdio MCP Server（环境变量 `OFFERBOMBER_MCP_CONFIG`）。 |
+
+### MCP 工具清单（14 个，`stdio`，无发信工具）
+
+1. `get_profile_and_resumes` — 读取个人资料卡与全部 PDF 简历（元数据 + 提取文本）
+2. `update_profile` — 从对话直接更新个人求职意向与网申快捷资料卡
+3. `add_resume` — 将本地 PDF 简历入库（SHA-256 去重 + PyMuPDF 文本提取）
+4. `import_jobs` — 批量导入岗位列表、本地 CSV/JSON 文件或原始文本（中文安全去重）
+5. `list_jobs` — 按阶段、渠道、城市、最低匹配分及关键词分页查询
+6. `update_job_fields` — 更新单个岗位的备注、投递邮箱、网申链接、标题格式等
+7. `update_job_matches` — 回写匹配分、匹配理由与推荐简历 ID
+8. `update_job_stage` — 批量流转岗位阶段并写入时间线
+9. `create_application_drafts` — 创建或更新 `DRAFT` 邮件草稿（强制校验来源证据与防重）
+10. `mark_portal_applied` — 标记网申岗位已完成投递
+11. `list_applications` — 查询草稿、审批、已发送、失败、存疑及网申记录
+12. `sync_inbox` — 增量 IMAP 同步 + 中英回信分类，返回人工待确认队列
+13. `resolve_email_review` — 处理人工确认队列（关联岗位/阶段或忽略）
+14. `get_dashboard_summary` — 汇总各阶段统计、今日发送额度与待处理提醒
+
+### 8 张核心数据库表
+
+由 Alembic 统一管理（`src/offerbomber/migrations/versions/0001_v1_initial_schema.py`）：
+
+`user_profile` · `resumes` · `jobs` · `applications`（含 `uq_app_active_job_recipient` 防重唯一索引）· `email_accounts`（仅存 `credential_ref`，零明文密码）· `email_messages` · `status_events` · `app_settings`
 
 ---
 
-## MCP Server (14 Tools, `stdio`)
+## 更多文档与开源许可
 
-Start via `offerbomber mcp serve` (or `python -m offerbomber.integrations.mcp.server`):
-
-1. `get_profile_and_resumes` — Fetch `user_profile` and PDF resumes (metadata + extracted text).
-2. `update_profile` — Update the personal job-preference & portal quick-copy profile card directly from conversation.
-3. `add_resume` — Upload a local PDF resume, deduplicate by SHA-256, and extract text via PyMuPDF.
-4. `import_jobs` — Import structured job dicts, local JSON/CSV files, or raw text with Chinese-safe dedup.
-5. `list_jobs` — Filter & paginate jobs by stage, channel, location, min score, or keyword.
-6. `update_job_fields` — Update a job's notes, email, portal URL, subject rule, city, or channel.
-7. `update_job_matches` — Persist `match_score`, `match_reason`, and `recommended_resume_id`.
-8. `update_job_stage` — Batch transition jobs between stages and record `status_events`.
-9. `create_application_drafts` — Create/update `DRAFT` emails with `recipient_evidence` & anti-duplicate checks.
-10. `mark_portal_applied` — Mark an online-portal application completed and advance stage to `APPLIED`.
-11. `list_applications` — List `DRAFT`, `APPROVED`, `SENT`, `FAILED`, `UNKNOWN_DELIVERY`, and `APPLIED_MANUAL` records.
-12. `sync_inbox` — Run incremental IMAP sync + bilingual reply classification; returns `human_queue` for uncertain items.
-13. `resolve_email_review` — Confirm a manual email-to-job match (with optional stage transition) or ignore it.
-14. `get_dashboard_summary` — Return stage counts, channel breakdown, daily send quota, and pending action counts.
-
----
-
-## Mailbox Setup & Credential Safety
-
-- Run `offerbomber email setup` in your terminal or configure it in `offerbomber ui` → **个人中心**.
-- **Presets included**: QQ / Foxmail (`qq`), NetEase 163 (`163`), NetEase 126 (`126`), China Mobile 139 (`139`), China Telecom 189 (`189`), Outlook/Hotmail (`outlook`), and custom IMAP/SMTP (`custom`).
-- For QQ / 163 / 126 / 139 / 189: enable IMAP/SMTP in webmail settings and generate a **client authorization code (授权码)**—do not use your login password, and **never** paste authorization codes into AI chat.
-- Credentials are written only to the OS Keyring (or a `0600` local file when `--backend file` or keyring is unavailable). `config.yaml` and SQLite store zero secrets.
-
----
-
-## Database Schema (8 Core Tables)
-
-Managed cleanly by Alembic (`src/offerbomber/migrations/versions/0001_v1_initial_schema.py`):
-
-1. `user_profile` — Personal preferences & portal quick-copy profile card.
-2. `resumes` — Uploaded PDF resumes, SHA-256 dedup, extracted text, tags, default flag.
-3. `jobs` — Deduplicated postings (`NEW`, `SHORTLISTED`, `APPLIED`, `ASSESSMENT`, `INTERVIEW`, `OFFER`, `REJECTED`, `ARCHIVED`).
-4. `applications` — Email drafts/deliveries and manual portal records, guarded by partial unique index `uq_app_active_job_recipient` on `(job_id, lower(recipient_email))` for active/sent email applications.
-5. `email_accounts` — IMAP/SMTP connection metadata + UID/UIDVALIDITY sync cursor (`credential_ref` only, zero secrets).
-6. `email_messages` — Synced replies, bilingual classification, confidence, and human review status.
-7. `status_events` — Full audit timeline of stage transitions.
-8. `app_settings` — Runtime defaults (`daily_send_limit`, `send_interval_seconds`).
-
----
-
-## Documentation
-
-- [`SKILL.md`](SKILL.md) — Universal AI host skill instructions (zero-tech one-sentence onboarding for WorkBuddy / DeepSeek Harness / Codex / Claude Code).
-- [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) — Auto-discovered entry instructions for Codex, Claude Code, and generic agents.
-- [`docs/HOST_SETUP.md`](docs/HOST_SETUP.md) — Step-by-step host configuration (`mcpServers` JSON/YAML/CLI) & full end-to-end textual walkthroughs.
-- [`docs/V1_PRD_AND_ARCHITECTURE.md`](docs/V1_PRD_AND_ARCHITECTURE.md) — Full product requirements and v1.0 architecture specification.
-- [`config.example.yaml`](config.example.yaml) — Minimal v1.0 configuration template.
+- [`SKILL.md`](SKILL.md) — 通用 AI 宿主自动配置与全流程操作协议
+- [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) — Codex / WorkBuddy / DeepSeek Harness / Claude Code 自动加载规则
+- [`docs/HOST_SETUP.md`](docs/HOST_SETUP.md) — 各宿主手动 MCP 配置与完整流程走查
+- [`docs/V1_PRD_AND_ARCHITECTURE.md`](docs/V1_PRD_AND_ARCHITECTURE.md) — v1.0 产品需求与精简架构规范
+- [`config.example.yaml`](config.example.yaml) — 极简配置模板
 
 ## License
 
-Apache License 2.0 (`LICENSE`).
+Apache License 2.0（[`LICENSE`](LICENSE)）。

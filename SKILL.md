@@ -35,16 +35,22 @@ OfferBomber v1.0 is a **local-first, zero-LLM-key, zero-Node.js** All-in-One job
 
 ## 1. 一句话全自动配置协议（One-Sentence Auto-Bootstrap）
 
-每当用户说类似**“帮我配置好 OfferBomber”**、**“帮我安装 OfferBomber”**、**“我想用 OfferBomber 找工作/实习”**，或打开仓库初次对话时，立即按顺序自动执行以下 5 步，**不要停下来让用户执行命令**：
+每当用户说类似**“帮我配置好 OfferBomber”**、**“帮我安装 OfferBomber”**、**“我想用 OfferBomber 找工作/实习”**，或打开仓库初次对话时，立即按顺序自动执行以下步骤，**不要停下来让用户执行命令**：
 
-1. **静默检测与安装环境（如尚未安装）**：
+0. **自动获取项目（如本地尚未下载）**：
+   - 若当前目录不是 OfferBomber 仓库（缺少 `pyproject.toml` 或 `src/offerbomber/`），先自动克隆 `https://github.com/Anthony-Li-Anran/OfferBomber.git` 到本地用户目录（如 `~/OfferBomber` 或当前工作区）并切入该目录。
+1. **国内零失败准备 Python 3.12+ 与依赖（如尚未安装）**：
    - 按优先级探测可用 Python（要求 `>=3.12`）：先检查 PATH 中的 `offerbomber`，再检查当前激活的 Python / conda / `.venv`、Windows `py -3.12` / `py -3`、`uv`、`python3`。
-   - 若找不到已安装的 `offerbomber`：在仓库根目录（若需克隆则先确定本地目录）自动创建 `.venv`（或使用用户当前已激活的 3.12+ 环境）并静默运行 `pip install -e .`。
+   - 若找不到 Python `>=3.12`：优先检查/自动安装 `uv`，执行 `uv venv --python 3.12 .venv` 自动拉取免安装的 Python 3.12 创建隔离环境（完全不需要用户自己去官网装 Python）。
+   - 安装依赖 `pip install -e .`（或 `uv pip install -e .`）；若遇到网络超时、SSL 或拉取缓慢（常见于国内网络），**立即自动切换清华镜像源重试**：
+     - `pip install -e . -i https://pypi.tuna.tsinghua.edu.cn/simple`（或 `uv pip install -e . -i https://pypi.tuna.tsinghua.edu.cn/simple`）。
 2. **静默初始化本地工作区**：
-   - 执行 `offerbomber init --json`（如返回 `error == "config_exists"`，说明已经初始化过，直接视为成功继续，不要报错打断用户）。
-3. **静默在后台启动本地 Web 看板并确认可访问**：
-   - 先检查 `http://127.0.0.1:8765/api/health` 是否已有实例在运行；如果没有，在后台拉起 `offerbomber ui --no-browser`（默认仅绑定 `127.0.0.1:8765`），等待并验证 `/api/health` 返回正常。
-   - 完成后直接把可点击网址 `http://127.0.0.1:8765` 发给用户。
+   - 使用对应虚拟环境可执行文件执行 `offerbomber init --json`（Windows: `.venv\Scripts\offerbomber.exe init --json`，Linux/macOS: `.venv/bin/offerbomber init --json`）；如返回 `error == "config_exists"`，说明已经初始化过，直接视为成功继续。
+3. **脱离终端在后台启动本地 Web 看板（严禁前台阻塞运行！）**：
+   - 必须执行 `offerbomber ui --background --no-browser --json`（Windows/macOS/Linux 均会自动脱离宿主终端独立保活、等待健康检查真正通过后立即返回 JSON `{"ok": true, "running": true, "url": "http://127.0.0.1:8765", ...}`）。
+   - **绝对不要**直接跑不带 `--background` 的 `offerbomber ui`，否则宿主的单命令超时或清理子进程机制会让用户点链接打不开！
+   - 完成后直接把 JSON 返回的可点击网址 `url`（通常是 `http://127.0.0.1:8765`）发给用户。
+   - 用户说“关闭网页 / 关后台”时，执行 `offerbomber ui --stop --json`。
 4. **通过自然聊天收集简历与个人求职信息并直接入库（绝不让用户二次上传）**：
    - 当用户在对话中上传/发送/拖入 PDF 简历（无论是附件还是本地路径）时，**绝对不要让用户去网页「个人中心」重新上传**！你必须立刻定位宿主保存的该 PDF 文件（如对话附件目录 `.user_uploaded/` 或用户给出的路径），若原始文件名是随机哈希/临时名则先复制重命名为整洁的简历文件名（如 `姓名_学校_简历.pdf`），立即调用 `add_resume`（或 `offerbomber resume add ... --default --json`）自动入库，并给已打分岗位绑定 `recommended_resume_id`；
    - 同时提取简历中的姓名/电话/邮箱/学校/专业/学历/毕业年份，立即调用 `update_profile`（或 `offerbomber resume profile ... --json`）自动填好个人资料卡。
@@ -147,9 +153,11 @@ Every command accepts `--config PATH` (defaults to `./config.yaml`). Always pass
    ```bash
    offerbomber init --json
    ```
-2. **`ui`** — Launch local zero-Node.js Web dashboard (binds `127.0.0.1:8765` by default):
+2. **`ui`** — Launch, check, or stop the local zero-Node.js Web dashboard (binds `127.0.0.1:8765` by default):
    ```bash
-   offerbomber ui --no-browser
+   offerbomber ui --background --no-browser --json
+   offerbomber ui --status --json
+   offerbomber ui --stop --json
    offerbomber ui --port 8765
    ```
 3. **`resume`** — Manage 1–N PDF resumes and personal profile card (`add`, `list`, `show`, `delete`, `set-default`, `profile`):

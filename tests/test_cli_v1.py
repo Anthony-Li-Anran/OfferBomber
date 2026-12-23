@@ -687,3 +687,71 @@ def test_ui_uses_config_defaults_and_falls_back_when_port_busy(tmp_path: Path, m
         res_explicit = runner.invoke(app, ["ui", "--port", "9123", "--no-browser"])
         assert res_explicit.exit_code == 0
         assert captured["port"] == 9123
+
+
+def test_ui_background_status_and_stop_lifecycle(tmp_path: Path, monkeypatch):
+    import urllib.request
+
+    repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(repo_root / "src"))
+    assert runner.invoke(app, ["init", "--json"]).exit_code == 0
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = int(probe.getsockname()[1])
+
+    # Mutual exclusion check
+    bad = runner.invoke(app, ["ui", "--background", "--stop", "--json"])
+    assert bad.exit_code != 0
+    assert _parse_json_stdout(bad)["error"] == "invalid_input"
+
+    # Initially not running
+    s0 = runner.invoke(app, ["ui", "--status", "--json"])
+    assert s0.exit_code == 0
+    assert _parse_json_stdout(s0)["running"] is False
+
+    try:
+        start = runner.invoke(
+            app,
+            ["ui", "--background", "--port", str(free_port), "--no-browser", "--json"],
+        )
+        assert start.exit_code == 0, start.stdout + start.stderr
+        sp = _parse_json_stdout(start)
+        assert sp["ok"] is True
+        assert sp["running"] is True
+        assert sp["already_running"] is False
+        assert sp["pid"] > 0
+        assert sp["url"] == f"http://127.0.0.1:{free_port}"
+
+        with urllib.request.urlopen(f"{sp['url']}/api/health", timeout=3) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "version": "1.0.0"}
+
+        # Idempotent re-start reports already_running=True with same PID
+        start2 = runner.invoke(
+            app,
+            ["ui", "--background", "--port", str(free_port), "--no-browser", "--json"],
+        )
+        assert start2.exit_code == 0
+        sp2 = _parse_json_stdout(start2)
+        assert sp2["ok"] is True
+        assert sp2["already_running"] is True
+        assert sp2["pid"] == sp["pid"]
+
+        # Status reports running=True
+        s1 = runner.invoke(app, ["ui", "--status", "--json"])
+        assert s1.exit_code == 0
+        s1p = _parse_json_stdout(s1)
+        assert s1p["running"] is True
+        assert s1p["pid"] == sp["pid"]
+    finally:
+        stop_res = runner.invoke(app, ["ui", "--stop", "--json"])
+        assert stop_res.exit_code == 0, stop_res.stdout + stop_res.stderr
+        stop_payload = _parse_json_stdout(stop_res)
+        assert stop_payload["ok"] is True
+
+    # Confirm cleanly stopped
+    s2 = runner.invoke(app, ["ui", "--status", "--json"])
+    assert s2.exit_code == 0
+    assert _parse_json_stdout(s2)["running"] is False
